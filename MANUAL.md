@@ -963,6 +963,7 @@ DevDesk asks the Claude CLI (`devdesk.sessions.claudePath`) for this list. It as
 
 - If the CLI doesn't answer, DevDesk reads your skill and command folders instead.
 - A skill or command you add to those folders appears in the menu right away. You don't have to wait for the CLI's next answer. It also runs right away.
+- A plugin you install or turn on (`/plugin install` in a session, `claude plugin install` in a terminal, for you, the project or only you in the project) appears the next time you open the menu, here and on the web page. DevDesk then asks the CLI for its list again.
 
 Commands that load late, such as MCP and plugin prompts, show up while the menu is open.
 

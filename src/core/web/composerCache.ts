@@ -13,6 +13,8 @@ export interface ComposerCacheDeps {
   list(dir: string): Promise<CliListing | undefined>;
   /** The skills and commands on disk for `dir`. */
   disk(dir: string): Promise<SlashCommand[]>;
+  /** Changes when a plugin is installed, enabled or turned off for `dir` (`pluginFilesStamp`); the CLI is then asked again. */
+  stamp?(dir: string): Promise<string>;
   now(): number;
 }
 
@@ -23,6 +25,10 @@ interface Entry {
   asking: boolean;
   onDisk: SlashCommand[] | undefined;
   diskAt: number;
+  /** `stamp` when the folders were read. */
+  stamp?: string;
+  /** The plugins changed while the CLI was asked: its answer may predate that, so it is asked again after it. */
+  stale: boolean;
 }
 
 /**
@@ -38,12 +44,19 @@ export class ComposerCache {
   /** What there is for `dir` now; `pending` while the CLI is being asked and has not answered once yet. */
   async get(dir: string): Promise<{ listing: CliListing | undefined; onDisk: SlashCommand[]; pending: boolean }> {
     const e = this.entry(dir);
-    this.refresh(dir, e);
     const now = this.d.now();
     if (!e.onDisk || now - e.diskAt > DISK_TTL_MS) {
-      e.onDisk = await this.d.disk(dir).catch(() => e.onDisk ?? []);
+      const [onDisk, stamp] = await Promise.all([this.d.disk(dir).catch(() => e.onDisk ?? []), this.d.stamp?.(dir).catch(() => undefined)]);
+      e.onDisk = onDisk;
       e.diskAt = now;
+      // Another plugin set: ask the CLI again now (or once more after an ask under way, which may predate the change).
+      if (e.stamp !== undefined && stamp !== e.stamp) {
+        if (e.asking) e.stale = true;
+        else e.until = 0;
+      }
+      e.stamp = stamp;
     }
+    this.refresh(dir, e);
     return { listing: e.listing, onDisk: e.onDisk, pending: e.asking && !e.listing };
   }
 
@@ -55,7 +68,7 @@ export class ComposerCache {
   private entry(dir: string): Entry {
     let e = this.entries.get(dir);
     if (!e) {
-      e = { listing: undefined, until: 0, asking: false, onDisk: undefined, diskAt: 0 };
+      e = { listing: undefined, until: 0, asking: false, onDisk: undefined, diskAt: 0, stale: false };
       this.entries.set(dir, e);
     }
     return e;
@@ -70,7 +83,8 @@ export class ComposerCache {
       .then((listing) => {
         e.asking = false;
         if (listing) e.listing = listing;
-        e.until = this.d.now() + (listing ? LISTING_TTL_MS : RETRY_MS);
+        e.until = e.stale ? 0 : this.d.now() + (listing ? LISTING_TTL_MS : RETRY_MS);
+        e.stale = false;
       });
   }
 }

@@ -710,6 +710,34 @@ describe('prompt box tools', () => {
     expect(posted(p)).toBeUndefined();
   });
 
+  it('asks for the commands again each time the / menu opens, so a plugin installed since is offered', async () => {
+    let current = info;
+    const p = await page((m, url) => (m === 'GET' && url === 'api/composer?dir=%2Fws%2Fmain' ? { status: 200, body: current } : answers(m, url)));
+    const asked = () => p.calls.filter((c) => c.url === 'api/composer?dir=%2Fws%2Fmain').length;
+    const before = asked();
+    // Just loaded: opening the menu does not ask again.
+    type(p, '/');
+    press(p, 'Escape');
+    expect(asked()).toBe(before);
+    current = { ...info, commands: [...info.commands, { name: 'acme:deploy', description: 'Deploy', origin: 'acme' }] };
+    const realNow = p.win.Date.now.bind(p.win.Date);
+    let later = 6000;
+    p.win.Date.now = () => realNow() + later;
+    type(p, '');
+    type(p, '/');
+    type(p, '/m');
+    expect(asked()).toBe(before + 1);
+    await p.settle();
+    type(p, '/acme');
+    expect(p.$$('.slash-row .slash-name').map((e) => e.textContent)).toEqual(['/acme:deploy']);
+    press(p, 'Escape');
+    later = 13_000;
+    type(p, '');
+    type(p, '/');
+    expect(asked()).toBe(before + 2);
+    await p.settle();
+  });
+
   it('moves with the arrows and closes with Escape', async () => {
     const p = await page(answers);
     type(p, '/');

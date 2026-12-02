@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { listClaude } from '../core/cliList';
 import { listProcesses } from '../core/processes';
 import { programStatusDirIn, readCardProgramStatus } from '../core/programStatus';
-import { discoverSlashCommands } from '../core/slashCommands';
+import { discoverSlashCommands, pluginFilesStamp } from '../core/slashCommands';
 import { claudeInvocationOf } from '../core/web/composer';
 import { ComposerCache } from '../core/web/composerCache';
 import { processAlive } from '../core/sessions';
@@ -94,6 +94,7 @@ async function main(): Promise<void> {
     composer: new ComposerCache({
       list: (dir) => listClaude(claudeInvocationOf(config.claude), dir, undefined, (m) => log(m), config.claude.env),
       disk: (dir) => discoverSlashCommands(config.claude.configDir || join(homedir(), '.claude'), [dir]),
+      stamp: (dir) => pluginFilesStamp(config.claude.configDir || join(homedir(), '.claude'), [dir]),
       now: Date.now,
     }),
     ...(accessKeys ? { accessKeys } : {}),

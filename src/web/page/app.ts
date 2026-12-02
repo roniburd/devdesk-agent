@@ -48,6 +48,8 @@ const NEW_SESSION_WAIT_MS = 30_000;
 /** While the Claude CLI is still listing a folder's commands and models, a prompt box asks again this often, this many times. */
 const COMPOSER_RETRY_MS = 3000;
 const COMPOSER_RETRIES = 10;
+/** Opening the `/` menu asks for the commands again (a plugin was installed meanwhile) when the last answer is older than this. */
+const COMPOSER_FRESH_MS = 5000;
 
 // ---- The card feed: one event stream for every screen, or polling when the stream keeps failing. ----
 
@@ -371,6 +373,8 @@ function sessionView(id: string): View {
   let tab: Tab = 'transcript';
   let dir: string | undefined;
   let infoTimer: number | undefined;
+  /** When the `/` commands last came (`COMPOSER_FRESH_MS`). */
+  let infoAt = 0;
   let dialog = false;
   let ended = false;
   let lost = false;
@@ -439,7 +443,10 @@ function sessionView(id: string): View {
       },
     },
   });
-  const tools = promptTools(text, { run: () => void send(), changed: () => {}, rows: replyMenu, pills: false, id: 'reply-slash' });
+  const tools = promptTools(text, { run: () => void send(), changed: () => {}, rows: replyMenu, pills: false, id: 'reply-slash', opened: () => {
+      if (Date.now() - infoAt > COMPOSER_FRESH_MS) void loadInfo();
+    },
+  });
   const sendButton = h('button', { class: 'button primary send', text: 'Send', attrs: { type: 'submit' } });
   const interrupt = h(
     'button',
@@ -525,6 +532,7 @@ function sessionView(id: string): View {
     const asked = dir;
     const r = await api<ComposerResponse>('GET', `api/composer?dir=${encodeURIComponent(asked)}`);
     if (disposed || dir !== asked || !r.data) return;
+    infoAt = Date.now();
     tools.setInfo(r.data);
     if (r.data.listing && tries < COMPOSER_RETRIES) infoTimer = window.setTimeout(() => void loadInfo(tries + 1), COMPOSER_RETRY_MS);
   }
@@ -774,6 +782,8 @@ function composer(): View & { focus(): void } {
   let waiting: { tmuxSession: string; until: number; from: string } | undefined;
   let waitTimer: number | undefined;
   let infoTimer: number | undefined;
+  /** When the `/` commands last came (`COMPOSER_FRESH_MS`). */
+  let infoAt = 0;
   /** The text a notice asked to confirm (an unknown command): Start again with it sends it anyway. */
   let confirming: string | undefined;
   const notice = h('p', { class: 'notice', attrs: { 'aria-live': 'polite' } });
@@ -811,7 +821,10 @@ function composer(): View & { focus(): void } {
       },
     },
   });
-  const tools = promptTools(prompt, { run: () => void submit(), changed: () => fit() });
+  const tools = promptTools(prompt, { run: () => void submit(), changed: () => fit(), opened: () => {
+      if (Date.now() - infoAt > COMPOSER_FRESH_MS) void loadInfo(folder.value);
+    },
+  });
   const folder = h('select', { class: 'folder-pick', attrs: { name: 'dir', 'aria-label': 'Folder' } }, h('option', { text: 'Loading folders…', attrs: { value: '' } }));
   folder.disabled = true;
   folder.addEventListener('change', () => void loadInfo(folder.value));
@@ -856,6 +869,7 @@ function composer(): View & { focus(): void } {
     if (!dir) return;
     const r = await api<ComposerResponse>('GET', `api/composer?dir=${encodeURIComponent(dir)}`);
     if (disposed || folder.value !== dir || !r.data) return;
+    infoAt = Date.now();
     tools.setInfo(r.data);
     fit();
     if (r.data.listing && tries < COMPOSER_RETRIES) infoTimer = window.setTimeout(() => void loadInfo(dir, tries + 1), COMPOSER_RETRY_MS);

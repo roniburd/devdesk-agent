@@ -3,7 +3,7 @@ import type { CliListing } from '../../src/core/cliStream';
 import { DEFAULT_MODES } from '../../src/core/modes';
 import type { SlashCommand } from '../../src/core/slashCommands';
 import { claudeInvocationOf, composerResponse, launchArgs, webModels } from '../../src/core/web/composer';
-import { ComposerCache, LISTING_TTL_MS, RETRY_MS } from '../../src/core/web/composerCache';
+import { ComposerCache, DISK_TTL_MS, LISTING_TTL_MS, RETRY_MS } from '../../src/core/web/composerCache';
 import type { DaemonConfig } from '../../src/core/web/config';
 import { boxAction, replyAction, replyMenu, slashMenu } from '../../src/core/web/promptBox';
 import type { ComposerResponse } from '../../src/core/web/types';
@@ -94,6 +94,7 @@ describe('claudeInvocationOf', () => {
 describe('ComposerCache', () => {
   const setup = () => {
     let now = 0;
+    let stamp = 'a';
     const asks: string[] = [];
     let answer: ((l: CliListing | undefined) => void) | undefined;
     const cache = new ComposerCache({
@@ -102,9 +103,10 @@ describe('ComposerCache', () => {
         return new Promise((r) => (answer = r));
       },
       disk: async () => onDisk,
+      stamp: async () => stamp,
       now: () => now,
     });
-    return { cache, asks, answer: (l: CliListing | undefined) => answer!(l), at: (t: number) => (now = t) };
+    return { cache, asks, answer: (l: CliListing | undefined) => answer!(l), at: (t: number) => (now = t), stamp: (s: string) => (stamp = s) };
   };
   const tick = () => new Promise((r) => setTimeout(r, 0));
 
@@ -122,6 +124,35 @@ describe('ComposerCache', () => {
     expect(c.asks).toHaveLength(1);
     c.at(LISTING_TTL_MS + 1);
     expect(await c.cache.get('/w')).toMatchObject({ listing, pending: false });
+    expect(c.asks).toHaveLength(2);
+  });
+
+  it('asks the CLI again, before 5 minutes, once the plugins change', async () => {
+    const c = setup();
+    await c.cache.get('/w');
+    c.answer(listing);
+    await tick();
+    c.stamp('b');
+    c.at(DISK_TTL_MS + 1);
+    await c.cache.get('/w');
+    expect(c.asks).toHaveLength(2);
+    c.answer(listing);
+    await tick();
+    c.at(2 * DISK_TTL_MS + 2);
+    await c.cache.get('/w');
+    expect(c.asks).toHaveLength(2);
+  });
+
+  it('asks once more when the plugins change while the CLI is asked', async () => {
+    const c = setup();
+    await c.cache.get('/w');
+    c.stamp('b');
+    c.at(DISK_TTL_MS + 1);
+    await c.cache.get('/w');
+    expect(c.asks).toHaveLength(1);
+    c.answer(listing);
+    await tick();
+    await c.cache.get('/w');
     expect(c.asks).toHaveLength(2);
   });
 

@@ -7,6 +7,7 @@ import { menuCommands } from '../src/core/commandMenu';
 import {
   discoverSlashCommands,
   enabledPlugins,
+  pluginFilesStamp,
   filterCommands,
   parseCliCommands,
   parseFrontMatter,
@@ -152,6 +153,80 @@ describe('discoverSlashCommands', () => {
       ['deploy', 'Linked command'],
       ['linked', 'Linked skill'],
     ]);
+  });
+
+  it("turns plugins on and off with the project's shared and local settings, as Claude Code does", async () => {
+    const claude = join(dir, 'home', '.claude');
+    const ws = join(dir, 'ws');
+    await put(
+      'home/.claude/plugins/installed_plugins.json',
+      JSON.stringify({
+        plugins: {
+          'shared@m': [{ scope: 'user', installPath: join(dir, 'p/shared') }],
+          'team@m': [{ scope: 'project', projectPath: ws, installPath: join(dir, 'p/team') }],
+          'mine@m': [{ scope: 'user', installPath: join(dir, 'p/mine') }],
+        },
+      }),
+    );
+    await put('home/.claude/settings.json', JSON.stringify({ enabledPlugins: { 'shared@m': true, 'mine@m': true } }));
+    await put('ws/.claude/settings.json', JSON.stringify({ enabledPlugins: { 'team@m': true } }));
+    await put('ws/.claude/settings.local.json', JSON.stringify({ enabledPlugins: { 'mine@m': false } }));
+    expect(await enabledPlugins(claude, [ws])).toEqual(
+      new Map([
+        ['shared', join(dir, 'p/shared')],
+        ['team', join(dir, 'p/team')],
+      ]),
+    );
+    expect(await enabledPlugins(claude)).toEqual(
+      new Map([
+        ['shared', join(dir, 'p/shared')],
+        ['mine', join(dir, 'p/mine')],
+      ]),
+    );
+  });
+
+  it("uses a plugin's install for this project, else its user install, never another project's", async () => {
+    const claude = join(dir, 'home', '.claude');
+    const ws = join(dir, 'ws');
+    await put(
+      'home/.claude/plugins/installed_plugins.json',
+      JSON.stringify({
+        plugins: {
+          'both@m': [
+            { scope: 'local', projectPath: join(dir, 'other'), installPath: join(dir, 'p/other') },
+            { scope: 'user', installPath: join(dir, 'p/user') },
+          ],
+          'here@m': [{ scope: 'local', projectPath: ws, installPath: join(dir, 'p/here') }],
+          'elsewhere@m': [{ scope: 'local', projectPath: join(dir, 'other'), installPath: join(dir, 'p/elsewhere') }],
+        },
+      }),
+    );
+    await put('home/.claude/settings.json', JSON.stringify({ enabledPlugins: { 'both@m': true, 'here@m': true, 'elsewhere@m': true } }));
+    // A worktree inside the project counts as the project.
+    expect(await enabledPlugins(claude, [join(ws, 'src', 'pkg')])).toEqual(
+      new Map([
+        ['both', join(dir, 'p/user')],
+        ['here', join(dir, 'p/here')],
+      ]),
+    );
+    expect(await enabledPlugins(claude, [join(dir, 'other')])).toEqual(
+      new Map([
+        ['both', join(dir, 'p/other')],
+        ['elsewhere', join(dir, 'p/elsewhere')],
+      ]),
+    );
+  });
+
+  it('changes its plugin stamp when a plugin is installed or enabled', async () => {
+    const claude = join(dir, 'home', '.claude');
+    const ws = join(dir, 'ws');
+    const before = await pluginFilesStamp(claude, [ws]);
+    expect(await pluginFilesStamp(claude, [ws])).toBe(before);
+    await put('ws/.claude/settings.local.json', JSON.stringify({ enabledPlugins: { 'x@m': true } }));
+    const enabled = await pluginFilesStamp(claude, [ws]);
+    expect(enabled).not.toBe(before);
+    await put('home/.claude/plugins/installed_plugins.json', '{}');
+    expect(await pluginFilesStamp(claude, [ws])).not.toBe(enabled);
   });
 
   it('finds nothing (and does not fail) when there is nothing to read', async () => {

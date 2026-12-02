@@ -3,7 +3,7 @@ import { listClaude } from '../claudeCommands';
 import { claudeConfigDir, claudeDefaultAccount, claudeInvocation, workspaceRoot } from '../config';
 import { accountEnv } from '../core/accounts';
 import type { CliListing } from '../core/cliStream';
-import { discoverSlashCommands, type SlashCommand, withBuiltins, withDiskCommands } from '../core/slashCommands';
+import { discoverSlashCommands, pluginFilesStamp, type SlashCommand, withBuiltins, withDiskCommands } from '../core/slashCommands';
 
 /** The CLI is asked for its commands again after this (a plugin or skill was installed meanwhile). */
 const COMMANDS_TTL_MS = 5 * 60_000;
@@ -19,6 +19,8 @@ interface CacheEntry {
   /** What the skill and command folders hold (all `/` has until the CLI answers; then what its list lacks), read at `folderAt`. */
   folder: SlashCommand[] | undefined;
   folderAt: number;
+  /** `pluginFilesStamp` when the folders were read: when it changes, a plugin was installed, enabled or turned off. */
+  stamp?: string;
   asking: boolean;
   /** Resolves once this ask has a list, or the CLI did not answer. */
   listed: Promise<void>;
@@ -93,8 +95,18 @@ export class CliListings {
     if (!cached || (Date.now() > cached.until && !cached.asking)) this.ask(key, dir, cached);
     const entry = this.cache.get(key)!;
     if (options.rescan || !entry.folder || Date.now() - entry.folderAt > FOLDER_TTL_MS) {
-      entry.folder = await folderCommands(dir);
+      const [folder, stamp] = await Promise.all([folderCommands(dir), pluginFilesStamp(claudeConfigDir(), folderDirs(dir)).catch(() => undefined)]);
+      entry.folder = folder;
       entry.folderAt = Date.now();
+      // Another plugin set (`/plugin install` in a session, `claude plugin install` in a terminal): ask the CLI again
+      // now, not when its list is `COMMANDS_TTL_MS` old; an ask under way may predate the change, so ask once more after it.
+      if (entry.stamp !== undefined && stamp !== entry.stamp) {
+        if (entry.asking) entry.until = 0;
+        else this.ask(key, dir, entry);
+      }
+      const current = this.cache.get(key)!;
+      current.stamp = stamp;
+      return withBuiltins(current.listing ? withDiskCommands(current.listing.commands, folder) : folder);
     }
     return withBuiltins(entry.listing ? withDiskCommands(entry.listing.commands, entry.folder) : entry.folder);
   }
@@ -110,6 +122,7 @@ export class CliListings {
       listing: previous?.listing,
       folder: previous?.folder,
       folderAt: previous?.folderAt ?? 0,
+      ...(previous?.stamp !== undefined ? { stamp: previous.stamp } : {}),
       asking: true,
       listed: new Promise((resolve) => (answered = resolve)),
     };
@@ -130,7 +143,7 @@ export class CliListings {
         if (listing !== entry.listing) update(listing);
       } else {
         // The CLI did not answer (or may not run here): what the folders hold, and ask it again soon.
-        entry.until = Date.now() + RETRY_COMMANDS_MS;
+        entry.until = Math.min(entry.until, Date.now() + RETRY_COMMANDS_MS);
         // The pill stops keeping a remembered model for the CLI's answer.
         if (this.cache.get(key) === entry) this.onChange();
       }
@@ -141,7 +154,11 @@ export class CliListings {
 
 /** The skills and commands the folders hold; none when they cannot be read. */
 async function folderCommands(dir: string): Promise<SlashCommand[]> {
-  const dirs = [...new Set([dir, workspaceRoot()].filter((d): d is string => !!d))];
   // The default Claude account's skills and commands, as the CLI lists them for it.
-  return discoverSlashCommands(claudeConfigDir(), dirs).catch(() => []);
+  return discoverSlashCommands(claudeConfigDir(), folderDirs(dir)).catch(() => []);
+}
+
+/** The project folders whose `.claude/` counts for sessions in `dir`: it and the workspace root. */
+function folderDirs(dir: string): string[] {
+  return [...new Set([dir, workspaceRoot()].filter((d): d is string => !!d))];
 }

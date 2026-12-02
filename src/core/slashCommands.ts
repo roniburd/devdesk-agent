@@ -1,5 +1,5 @@
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { BUILTINS, type Builtin, type Category } from './builtins';
 import { readJson } from './json';
 
@@ -92,15 +92,53 @@ async function commands(dir: string, prefix: string, origin: string, depth = 0):
   return [...found(files), ...nested.flat()];
 }
 
-/** Install paths of the plugins `<claudeDir>/settings.json` enables, by plugin name (`superpowers@official` → `superpowers`). */
-export async function enabledPlugins(claudeDir: string): Promise<Map<string, string>> {
+/** The settings files that turn plugins on or off for `projectDirs`, in Claude Code's order (a later one wins): the user's, then each project's shared and local ones. */
+export function pluginSettingsFiles(claudeDir: string, projectDirs: readonly string[] = []): string[] {
+  // The first project folder wins over the others (as its skills do), so it comes last.
+  const projects = [...projectDirs].reverse().flatMap((d) => [join(d, '.claude', 'settings.json'), join(d, '.claude', 'settings.local.json')]);
+  return [join(claudeDir, 'settings.json'), ...projects];
+}
+
+/** The files whose change means another set of plugins (installed, enabled or turned off) for `projectDirs`. */
+export function pluginFiles(claudeDir: string, projectDirs: readonly string[] = []): string[] {
+  return [join(claudeDir, 'plugins', 'installed_plugins.json'), ...pluginSettingsFiles(claudeDir, projectDirs)];
+}
+
+/** A string that changes when one of `pluginFiles` is written, created or removed. */
+export async function pluginFilesStamp(claudeDir: string, projectDirs: readonly string[] = []): Promise<string> {
+  const stamps = await Promise.all(
+    pluginFiles(claudeDir, projectDirs).map(async (f) => {
+      const s = await stat(f).catch(() => undefined);
+      return s ? `${s.mtimeMs}:${s.size}` : '-';
+    }),
+  );
+  return stamps.join('|');
+}
+
+/** Whether `dir` is `project` or inside it. */
+const within = (dir: string, project: string) => dir === project || dir.startsWith(project.endsWith(sep) ? project : project + sep);
+
+/**
+ * Install paths of the plugins Claude Code enables for `projectDirs`, by plugin name (`superpowers@official` →
+ * `superpowers`): `enabledPlugins` of the user's settings, then each project's `.claude/settings.json` and
+ * `.claude/settings.local.json` (a later one wins, so `false` there turns a user's plugin off). A plugin installed for
+ * one project (scope `project` or `local`) counts only in that project; elsewhere its user install does.
+ */
+export async function enabledPlugins(claudeDir: string, projectDirs: readonly string[] = []): Promise<Map<string, string>> {
   const installed = (await readJson(join(claudeDir, 'plugins', 'installed_plugins.json')))?.plugins;
-  const enabled = (await readJson(join(claudeDir, 'settings.json')))?.enabledPlugins;
   const result = new Map<string, string>();
-  if (!installed || typeof installed !== 'object' || !enabled || typeof enabled !== 'object') return result;
+  if (!installed || typeof installed !== 'object') return result;
+  const enabled: Record<string, unknown> = {};
+  for (const settings of await Promise.all(pluginSettingsFiles(claudeDir, projectDirs).map((f) => readJson(f)))) {
+    const plugins = settings?.enabledPlugins;
+    if (plugins && typeof plugins === 'object') Object.assign(enabled, plugins);
+  }
   for (const [key, entries] of Object.entries(installed as Record<string, unknown>)) {
-    if ((enabled as Record<string, unknown>)[key] !== true || !Array.isArray(entries)) continue;
-    const path = (entries[0] as { installPath?: unknown } | undefined)?.installPath;
+    if (enabled[key] !== true || !Array.isArray(entries)) continue;
+    const installs = entries as { installPath?: unknown; scope?: unknown; projectPath?: unknown }[];
+    const forProject = installs.find((e) => typeof e?.projectPath === 'string' && e.projectPath && projectDirs.some((d) => within(d, e.projectPath as string)));
+    const general = installs.find((e) => e && (typeof e.projectPath !== 'string' || !e.projectPath) && e.scope !== 'project' && e.scope !== 'local');
+    const path = (forProject ?? general)?.installPath;
     if (typeof path === 'string' && path) result.set(key.split('@')[0], path);
   }
   return result;
@@ -108,10 +146,10 @@ export async function enabledPlugins(claudeDir: string): Promise<Map<string, str
 
 /**
  * The skills and commands Claude Code offers in `projectDirs` (their `.claude/`, which win over the user's), the user's
- * `<claudeDir>`, and enabled plugins (`plugin:name`), sorted by name. Unreadable files and directories are skipped.
+ * `<claudeDir>`, and the plugins enabled there (`plugin:name`), sorted by name. Unreadable files and directories are skipped.
  */
 export async function discoverSlashCommands(claudeDir: string, projectDirs: readonly string[]): Promise<SlashCommand[]> {
-  const plugins = await enabledPlugins(claudeDir);
+  const plugins = await enabledPlugins(claudeDir, projectDirs);
   const groups = await Promise.all([
     ...projectDirs.flatMap((d) => [skills(join(d, '.claude', 'skills'), '', 'project'), commands(join(d, '.claude', 'commands'), '', 'project')]),
     skills(join(claudeDir, 'skills'), '', 'user'),

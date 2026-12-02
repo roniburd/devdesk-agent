@@ -41,6 +41,8 @@ export interface PromptToolsOptions {
   pills?: boolean;
   /** Prefix of the menu's element ids, unique on the page (default `slash`). */
   id?: string;
+  /** The menu opened (it was closed): the page asks for the commands again, so a plugin installed since is offered. */
+  opened?(): void;
 }
 
 /** `prompt`'s tools. */
@@ -157,9 +159,11 @@ export function promptTools(prompt: HTMLTextAreaElement, o: PromptToolsOptions):
     rows = found.rows;
     start = found.start;
     if (!same) active = 0;
+    const wasOpen = open;
     open = true;
     menu.hidden = false;
     prompt.setAttribute('aria-expanded', 'true');
+    if (!wasOpen) o.opened?.();
     menu.replaceChildren(
       ...rows.map((r, i) =>
         h(
