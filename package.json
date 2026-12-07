@@ -3,7 +3,7 @@
   "displayName": "DevDesk for Claude Code",
   "description": "Claude Code sessions in tmux that keep running when VS Code closes, a Claude Board, and worktree diffs for git repositories, locally or over Remote-SSH.",
   "icon": "images/icon.png",
-  "version": "2.4.2",
+  "version": "2.5.0",
   "publisher": "roniburd",
   "license": "MIT",
   "engines": {
@@ -30,8 +30,6 @@
     "@types/node": "^20.0.0",
     "@types/vscode": "~1.95.0",
     "@vscode/vsce": "^3.2.0",
-    "@xterm/addon-fit": "^0.11.0",
-    "@xterm/xterm": "^6.0.0",
     "esbuild": "^0.24.0",
     "jsdom": "^25.0.1",
     "typescript": "^5.6.0",
@@ -2580,27 +2578,13 @@
             "markdownDescription": "For the `ngrok` tunnel: the account visitors sign in with; only the emails in `#devdesk.web.allowedUsers#` get through.",
             "order": 12
           },
-          "devdesk.web.sessionView": {
-            "type": "string",
-            "enum": [
-              "transcript",
-              "terminal-experimental"
-            ],
-            "enumDescriptions": [
-              "The transcript, the screen, and a reply box.",
-              "Experimental: the transcript and a reply box, with a Terminal tab instead of the screen: the session's live terminal, as on your desktop. While the Terminal tab shows, the session's window takes the phone's size; it takes your desktop's back when you type there."
-            ],
-            "default": "transcript",
-            "markdownDescription": "What the web page shows when you open a session. Each browser can choose its own in the page's settings (the gear); this is what a browser that didn't choose gets.",
-            "order": 13
-          },
           "devdesk.web.projectDays": {
             "type": "number",
             "default": 14,
             "minimum": 0,
             "maximum": 3650,
             "markdownDescription": "Web access serves every project (workspace root) a VS Code window on this machine opened in the last this many days, and the page switches between them. `0`: only the project of the window that ran Start.",
-            "order": 14
+            "order": 13
           }
         }
       }

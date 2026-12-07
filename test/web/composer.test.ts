@@ -208,6 +208,9 @@ describe('the prompt box', () => {
     expect(replyAction('/model opus', info.commands)).toEqual({ kind: 'send', text: '/model opus' });
     expect(replyAction('/nope', info.commands)).toEqual({ kind: 'send', text: '/nope' });
     expect(replyAction('/exit', info.commands)).toMatchObject({ kind: 'notice', text: expect.stringContaining('/exit does not run from Web Access') });
+    // The page's way to end a session, not the board's.
+    expect(replyAction('/exit', info.commands)).toMatchObject({ text: expect.stringContaining('End session: the … button in its header, or a long press on its card') });
+    expect(replyAction('/quit', info.commands)).toMatchObject({ text: expect.not.stringContaining('End on its card') });
   });
 
   it('starts on a prompt, a skill or an interactive command', () => {

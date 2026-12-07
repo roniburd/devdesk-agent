@@ -1,0 +1,24 @@
+ Plan: add polish1.txt
+
+ Context
+
+ Create polish1.txt in the project root
+ (/home/dev/project) containing the word hi.
+
+ Steps
+
+ 1. Confirm polish1.txt doesn't already exist, so nothing gets overwritten.
+ 2. Create polish1.txt with the content hi.
+ 3. Read the file back to verify it contains hi.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+────────────────────────────────────────────────────────────────────────────────
+ Would you like to proceed?
+
+   1. Yes, and use auto mode
+   2. Yes, manually approve edits
+ ❯ 3. Make it 2 steps, skip the existence check 
+      shift+tab to approve with this feedback
+ ↑ 5 more lines
+ ctrl+g to edit in VS Code · ~/.cl…/plan-adding-a-file-resilient-raccoon.md
+

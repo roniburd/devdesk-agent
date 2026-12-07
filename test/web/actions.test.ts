@@ -1,13 +1,17 @@
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { type ActionDeps, detailTurns, pressKey, type ResumeContext, resumeSession, sendText, sessionDetail, startSession } from '../../src/core/web/actions';
+import { type ActionDeps, answerSession, CLEAR_ROUNDS, detailTurns, endSession, notTaken, PLAN_MAX_BYTES, readPlan, pressKey, type ResumeContext, resumeSession, sendText, sessionDetail, startSession } from '../../src/core/web/actions';
 import { DETAIL_MAX_TAIL_BYTES } from '../../src/core/web/transcript';
+import { answerSheet } from '../../src/core/web/answerSheet';
+import { parseDialog } from '../../src/core/web/dialogScreen';
+import { mkdir, symlink } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import type { DaemonConfig } from '../../src/core/web/config';
 import type { SessionCard } from '../../src/core/sessions';
 import type { Feature } from '../../src/core/worktrees';
-import { DIALOG_SCREEN, EMPTY_SCREEN, fakeTmux, type FakeTmux, processTable, WORKING_SCREEN } from './fakes';
+import { claudeScreen, DIALOG_SCREEN, EMPTY_SCREEN, fakeTmux, type FakeTmux, processTable, WORKING_SCREEN } from './fakes';
 
 let tmp: string;
 beforeEach(async () => {
@@ -59,24 +63,60 @@ describe('sendText', () => {
     const t = fakeTmux({ capture: EMPTY_SCREEN });
     const d = deps(t);
     expect(await sendText(card(), 'hello', 'devdesk', d)).toEqual({ status: 200, body: { ok: true } });
-    // Pasted through a tmux buffer of its own (as the Claude Board types), then Enter.
-    expect(t.calls.slice(1).map((c) => c[0])).toEqual(['load-buffer', 'paste-buffer', 'send-keys']);
+    // Pasted through a tmux buffer of its own (as the Claude Board types), the pane read again (no dialog opened), then Enter.
+    expect(t.calls.slice(1).map((c) => c[0])).toEqual(['load-buffer', 'paste-buffer', 'capture-pane', 'send-keys']);
     expect(sendKeys(t)).toEqual([['send-keys', '-t', '%3', 'Enter']]);
     expect(d.servers).toEqual(['devdesk']);
   });
 
-  it('refuses while Claude works, and sends nothing', async () => {
+  it('types a reply while Claude works, which Claude Code queues, and says so', async () => {
     const t = fakeTmux({ capture: WORKING_SCREEN });
-    const r = await sendText(card(), 'hello', 'devdesk', deps(t));
-    expect(r.status).toBe(409);
-    expect(r.body).toMatchObject({ code: 'blocked', error: '"Fix it" is working: send your reply when it is done.' });
+    expect(await sendText(card(), 'hello', 'devdesk', deps(t))).toEqual({ status: 200, body: { ok: true, queued: true } });
+    expect(sendKeys(t)).toEqual([['send-keys', '-t', '%3', 'Enter']]);
+    const hooks = fakeTmux({ capture: EMPTY_SCREEN });
+    expect(await sendText(card({ state: 'working' }), 'hello', 'devdesk', deps(hooks))).toEqual({ status: 200, body: { ok: true, queued: true } });
+  });
+
+  it('refuses a /command while Claude works, and sends nothing, except one harmless then', async () => {
+    const t = fakeTmux({ capture: WORKING_SCREEN });
+    const r = await sendText(card(), '/compact', 'devdesk', deps(t));
+    expect(r).toMatchObject({ status: 409, body: { code: 'blocked', error: '"Fix it" is working: send /compact when it is done.' } });
+    expect((await sendText(card({ state: 'working' }), '/clear', 'devdesk', deps(fakeTmux({ capture: EMPTY_SCREEN })))).status).toBe(409);
+    expect(sendKeys(t)).toEqual([]);
+    expect(await sendText(card({ state: 'working' }), '/btw is it green?', 'devdesk', deps(fakeTmux({ capture: WORKING_SCREEN })))).toMatchObject({ status: 200 });
+  });
+
+  it('keeps the line breaks of a reply: one bracketed paste, then Enter', async () => {
+    const t = fakeTmux({ capture: EMPTY_SCREEN });
+    const pasted: string[] = [];
+    const run: typeof t.run = async (args) => {
+      if (args[0] === 'load-buffer') pasted.push(await readFile(args[3], 'utf8'));
+      return t.run(args);
+    };
+    expect(await sendText(card(), 'first line\nsecond line', 'devdesk', deps({ run, calls: t.calls }))).toMatchObject({ status: 200 });
+    expect(pasted).toEqual(['first line\nsecond line']);
+    expect(t.calls.slice(1).map((c) => c[0])).toEqual(['load-buffer', 'paste-buffer', 'capture-pane', 'send-keys']);
+    expect(t.calls.find((c) => c[0] === 'paste-buffer')).toContain('-p');
+  });
+
+  it('keeps Enter back when a dialog opened while the paste settled, and says the reply is typed, not sent', async () => {
+    const t = fakeTmux({ capture: WORKING_SCREEN });
+    let pasted = false;
+    const run: typeof t.run = async (args) => {
+      if (args[0] === 'paste-buffer') pasted = true;
+      if (args[0] === 'capture-pane' && pasted) return fakeTmux({ capture: DIALOG_SCREEN }).run(args);
+      return t.run(args);
+    };
+    const r = await sendText(card(), 'and the docs', 'devdesk', deps({ run, calls: t.calls }));
+    expect(r).toMatchObject({ status: 409, body: { code: 'blocked', error: expect.stringMatching(/^A question opened in "Fix it" before your reply was sent/) } });
+    expect(t.calls.map((c) => c[0])).toContain('paste-buffer');
     expect(sendKeys(t)).toEqual([]);
   });
 
-  it('refuses while the hooks say it works, whatever the screen shows', async () => {
-    const t = fakeTmux({ capture: EMPTY_SCREEN });
-    expect((await sendText(card({ state: 'working' }), 'hello', 'devdesk', deps(t))).status).toBe(409);
-    expect(sendKeys(t)).toEqual([]);
+  it('names a session titled by a paste without its pasted_content tags', async () => {
+    const t = fakeTmux({ capture: WORKING_SCREEN });
+    const r = await sendText(card({ name: undefined, prompt: '<pasted_content id="e511">\nBuild the app\n</pasted_content>' }), '/compact', 'devdesk', deps(t));
+    expect(r.body).toMatchObject({ error: '"Build the app" is working: send /compact when it is done.' });
   });
 
   it('refuses with a dialog open', async () => {
@@ -142,10 +182,55 @@ describe('sendText', () => {
 });
 
 describe('pressKey', () => {
-  it('sends one key', async () => {
+  it('sends Escape at once, without reading the pane', async () => {
     const t = fakeTmux();
     expect(await pressKey(card(), 'Escape', 'devdesk', deps(t))).toEqual({ status: 200, body: { ok: true } });
     expect(t.calls).toEqual([['send-keys', '-t', '%3', 'Escape']]);
+  });
+
+  it('presses a dialog key while a dialog is open', async () => {
+    for (const key of ['1', 'Down', 'Enter'] as const) {
+      const t = fakeTmux({ capture: DIALOG_SCREEN });
+      expect(await pressKey(card(), key, 'devdesk', deps(t))).toEqual({ status: 200, body: { ok: true } });
+      expect(sendKeys(t)).toEqual([['send-keys', '-t', '%3', key]]);
+    }
+  });
+
+  it('refuses a dialog key once no dialog is open, so a late tap never types into the prompt', async () => {
+    for (const key of ['1', 'Up', 'Enter'] as const) {
+      const t = fakeTmux({ capture: EMPTY_SCREEN });
+      const r = await pressKey(card(), key, 'devdesk', deps(t));
+      expect(r).toMatchObject({ status: 409, body: { code: 'blocked', error: expect.stringMatching(/^No question or dialog is open in "Fix it" any more/) } });
+      expect(sendKeys(t)).toEqual([]);
+    }
+  });
+
+  it('clear deletes what is typed at the prompt, line by line, until it is empty', async () => {
+    const typed = claudeScreen(['❯ line one', '  line two']);
+    let reads = 0;
+    const t = fakeTmux({ capture: typed });
+    const run: typeof t.run = async (args) => {
+      // Empty after the second round of keys.
+      if (args[0] === 'capture-pane' && ++reads > 2) return fakeTmux({ capture: EMPTY_SCREEN }).run(args);
+      return t.run(args);
+    };
+    expect(await pressKey(card(), 'clear', 'devdesk', deps({ run, calls: t.calls }))).toEqual({ status: 200, body: { ok: true } });
+    expect(sendKeys(t)).toEqual([
+      ['send-keys', '-t', '%3', 'C-e', 'C-k', 'C-u'],
+      ['send-keys', '-t', '%3', 'C-e', 'C-k', 'C-u'],
+    ]);
+  });
+
+  it('clear presses nothing at an empty prompt, refuses with a dialog open, and gives up when the text stays', async () => {
+    const empty = fakeTmux({ capture: EMPTY_SCREEN });
+    expect(await pressKey(card(), 'clear', 'devdesk', deps(empty))).toMatchObject({ status: 200 });
+    expect(sendKeys(empty)).toEqual([]);
+    const dialog = fakeTmux({ capture: DIALOG_SCREEN });
+    expect(await pressKey(card(), 'clear', 'devdesk', deps(dialog))).toMatchObject({ status: 409 });
+    expect(sendKeys(dialog)).toEqual([]);
+    const stuck = fakeTmux({ capture: claudeScreen(['❯ stays']) });
+    expect(await pressKey(card(), 'clear', 'devdesk', deps(stuck))).toMatchObject({ status: 409, body: { error: expect.stringMatching(/could not clear/) } });
+    expect(sendKeys(stuck)).toHaveLength(CLEAR_ROUNDS);
   });
 
   it('presses keys while Claude works (to interrupt)', async () => {
@@ -155,12 +240,52 @@ describe('pressKey', () => {
 
   it('gives 400 for a key outside the list', async () => {
     const t = fakeTmux();
-    expect(await pressKey(card(), 'C-c' as 'Enter', 'devdesk', deps(t))).toMatchObject({ status: 400 });
+    expect(await pressKey(card(), 'C-z' as 'Enter', 'devdesk', deps(t))).toMatchObject({ status: 400 });
     expect(t.calls).toEqual([]);
   });
 
+  it("sends the Keys tray's arrows to Claude's prompt too, but never a digit or Enter without a dialog", async () => {
+    for (const key of ['Up', 'Down', 'Left', 'Right'] as const) {
+      const t = fakeTmux({ capture: EMPTY_SCREEN });
+      expect(await pressKey(card(), key, 'devdesk', deps(t), { tray: true })).toEqual({ status: 200, body: { ok: true } });
+      expect(sendKeys(t)).toEqual([['send-keys', '-t', '%3', key]]);
+    }
+    for (const key of ['1', 'Enter'] as const) {
+      const t = fakeTmux({ capture: EMPTY_SCREEN });
+      expect(await pressKey(card(), key, 'devdesk', deps(t), { tray: true })).toMatchObject({ status: 409 });
+      expect(sendKeys(t)).toEqual([]);
+    }
+  });
+
+  it('sends Tab and Shift+Tab at the prompt and in a dialog', async () => {
+    for (const capture of [EMPTY_SCREEN, DIALOG_SCREEN]) {
+      for (const key of ['Tab', 'BTab'] as const) {
+        const t = fakeTmux({ capture });
+        expect(await pressKey(card(), key, 'devdesk', deps(t), { tray: true })).toMatchObject({ status: 200 });
+        expect(sendKeys(t)).toEqual([['send-keys', '-t', '%3', key]]);
+      }
+    }
+  });
+
+  it("sends Ctrl+C to interrupt, close a dialog or clear what is typed, but not at Claude's empty idle prompt (it would start to exit)", async () => {
+    const ok = [
+      { capture: WORKING_SCREEN, c: card({ state: 'working' }) },
+      { capture: DIALOG_SCREEN, c: card() },
+      { capture: claudeScreen(['❯ typed']), c: card() },
+    ];
+    for (const { capture, c } of ok) {
+      const t = fakeTmux({ capture });
+      expect(await pressKey(c, 'C-c', 'devdesk', deps(t), { tray: true })).toMatchObject({ status: 200 });
+      expect(sendKeys(t)).toEqual([['send-keys', '-t', '%3', 'C-c']]);
+    }
+    const idle = fakeTmux({ capture: EMPTY_SCREEN });
+    expect(await pressKey(card(), 'C-c', 'devdesk', deps(idle), { tray: true })).toMatchObject({ status: 409, body: { error: expect.stringMatching(/only starts to exit Claude/) } });
+    expect(sendKeys(idle)).toEqual([]);
+  });
+
   it('gives 410 when the pane is gone or Claude is gone', async () => {
-    expect(await pressKey(card(), 'Enter', 'devdesk', deps(fakeTmux({ fail: { 'send-keys': 'no server running on /tmp/x' } })))).toMatchObject({ status: 410 });
+    expect(await pressKey(card(), 'Escape', 'devdesk', deps(fakeTmux({ fail: { 'send-keys': 'no server running on /tmp/x' } })))).toMatchObject({ status: 410 });
+    expect(await pressKey(card(), 'Enter', 'devdesk', deps(fakeTmux({ fail: { 'capture-pane': "can't find pane: %3" } })))).toMatchObject({ status: 410 });
     expect(await pressKey(card({ state: 'parked' }), 'Enter', 'devdesk', deps(fakeTmux()))).toMatchObject({ status: 410 });
   });
 });
@@ -233,8 +358,127 @@ describe('startSession', () => {
   });
 
   it('gives 502 when tmux fails', async () => {
-    const t = fakeTmux({ fail: { 'new-session': 'duplicate session: cc-main' } });
+    const t = fakeTmux({ fail: { 'new-session': 'no server running' } });
     expect(await startSession({ dir: '/w', prompt: '' }, features, [], cfg, deps(t))).toMatchObject({ status: 502, body: { code: 'tmux' } });
+  });
+
+  it('takes the next name when another start took this one meanwhile (duplicate session)', async () => {
+    const t = fakeTmux();
+    const run = t.run;
+    let n = 0;
+    t.run = async (args) => {
+      if (args.includes('new-session') && n++ === 0) {
+        t.calls.push(args);
+        throw new Error('duplicate session: cc-main');
+      }
+      return run(args);
+    };
+    expect(await startSession({ dir: '/w', prompt: '' }, features, [], cfg, deps(t))).toMatchObject({ status: 201, body: { tmuxSession: 'cc-main-2' } });
+  });
+});
+
+describe('answerSession', () => {
+  const DIALOG_KEY = answerSheet([], parseDialog(DIALOG_SCREEN))!.key;
+  /** A tmux whose pane shows `screens[i]` once `i` keys were sent. */
+  const stepping = (screens: string[]): FakeTmux => {
+    const t = fakeTmux();
+    let sent = 0;
+    const run = t.run;
+    t.run = async (args) => {
+      if (args[0] === 'send-keys') sent++;
+      if (args[0] === 'capture-pane') {
+        const one = fakeTmux({ capture: screens[Math.min(sent, screens.length - 1)] });
+        t.calls.push(args);
+        return one.run(args);
+      }
+      return run(args);
+    };
+    return t;
+  };
+
+  it("presses the row's digit, reads the pane again and answers once the dialog closed", async () => {
+    const t = stepping([DIALOG_SCREEN, EMPTY_SCREEN]);
+    const r = await answerSession(card(), { kind: 'dialog', choice: 1, label: 'No', sheet: DIALOG_KEY }, 'devdesk', deps(t), { timeoutMs: 200 });
+    expect(r).toEqual({ status: 200, body: { ok: true } });
+    expect(sendKeys(t)).toEqual([['send-keys', '-t', '%3', '2']]);
+  });
+
+  it('409 with what the screen shows when the dialog does not close, or is not the one answered; none with no dialog open', async () => {
+    const stuck = fakeTmux({ capture: DIALOG_SCREEN });
+    const r = await answerSession(card(), { kind: 'dialog', choice: 0, label: 'Yes', sheet: DIALOG_KEY }, 'devdesk', deps(stuck), { timeoutMs: 100 });
+    expect(r).toMatchObject({ status: 409, body: { code: 'blocked', error: expect.stringMatching(/expected the dialog to close, but the screen shows "Do you want to run this command\?"/) } });
+    const other = fakeTmux({ capture: DIALOG_SCREEN });
+    expect(await answerSession(card(), { kind: 'dialog', choice: 0, label: 'Always', sheet: DIALOG_KEY }, 'devdesk', deps(other), { timeoutMs: 100 })).toMatchObject({ status: 409 });
+    expect(sendKeys(other)).toEqual([]);
+    const none = fakeTmux({ capture: EMPTY_SCREEN });
+    expect(await answerSession(card(), { kind: 'dialog', choice: 0, label: 'Yes', sheet: DIALOG_KEY }, 'devdesk', deps(none))).toMatchObject({ status: 409, body: { error: expect.stringMatching(/No question or dialog is open/) } });
+    expect(sendKeys(none)).toEqual([]);
+  });
+
+  it('refuses (409, no key) an answer meant for another prompt with the same choices: the call or the screen differ', async () => {
+    const transcript = join(tmp, 's1.jsonl');
+    const call = (id: string, command: string) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] } });
+    const screenOf = (command: string) => DIALOG_SCREEN.replace(' Do you want', ` Bash command\n ${command}\n Do you want`);
+    await writeFile(transcript, call('A', 'date > a.txt'));
+    const a = await sessionDetail(card({ transcriptPath: transcript }), { now: Date.now(), stuckMs: 1, idleMs: 1, unread: new Set(), mode: 'urgency', recentMs: 1, unreadFirst: true, server: 'devdesk' }, deps(fakeTmux({ capture: screenOf('date > a.txt') })));
+    const keyA = a.status === 200 ? a.body.sheet!.key : '';
+    // The desktop answered A; B opened with the same labels.
+    await writeFile(transcript, `${call('A', 'date > a.txt')}\n${JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'A', content: 'ok' }] } })}\n${call('B', 'rm -rf build')}`);
+    const t = fakeTmux({ capture: screenOf('rm -rf build') });
+    const r = await answerSession(card({ transcriptPath: transcript }), { kind: 'dialog', choice: 0, label: 'Yes', sheet: keyA }, 'devdesk', deps(t));
+    expect(r).toMatchObject({ status: 409, body: { error: expect.stringMatching(/^The question changed before your answer was sent/) } });
+    expect(sendKeys(t)).toEqual([]);
+  });
+
+  it('runs one action at a time in a pane: Esc sent while an answer runs waits for all of it, then is not pressed', async () => {
+    const t = stepping([DIALOG_SCREEN, EMPTY_SCREEN]);
+    const d = deps(t);
+    const answering = answerSession(card(), { kind: 'dialog', choice: 1, label: 'No', sheet: DIALOG_KEY }, 'devdesk', d, { timeoutMs: 300 });
+    const esc = pressKey(card(), 'Escape', 'devdesk', d);
+    const [a, e] = await Promise.all([answering, esc]);
+    expect(a).toMatchObject({ status: 200 });
+    expect(e).toMatchObject({ status: 409, body: { error: expect.stringMatching(/answer .* went first, so the key was not pressed/) } });
+    expect(sendKeys(t).map((c) => c.at(-1))).toEqual(['2']);
+  });
+
+  it("checks what Claude Code made of the answer: declined questions are not taken; a plan's feedback or a chat is", async () => {
+    const transcript = join(tmp, 'r.jsonl');
+    const result = (content: string, is_error: boolean, extra?: unknown) =>
+      JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'q1', content, is_error }] }, ...(extra ? { toolUseResult: extra } : {}) });
+    const q = { kind: 'question' as const, tool: 'q1', answers: [{ choices: [0] }], sheet: 'k' };
+    await writeFile(transcript, result("The user doesn't want to proceed with this tool use.", true, 'User rejected tool use'));
+    expect(await notTaken(transcript, 'q1', q, 0)).toBe('Skipped');
+    await writeFile(transcript, result('The user answered: "A?"="x".', false, { answers: { 'A?': 'x' } }));
+    expect(await notTaken(transcript, 'q1', q, 0)).toBeUndefined();
+    await writeFile(transcript, result('… the user said:\nThe user wants to clarify these questions.', true));
+    expect(await notTaken(transcript, 'q1', { kind: 'chat', tool: 'q1', sheet: 'k' }, 0)).toBeUndefined();
+    await writeFile(transcript, result('… the user said:\nshorter', true));
+    expect(await notTaken(transcript, 'q1', { kind: 'plan', tool: 'q1', choice: 2, label: 'Tell Claude what to change', text: 'shorter', sheet: 'k' }, 0)).toBeUndefined();
+    expect(await notTaken(transcript, 'q1', { kind: 'plan', tool: 'q1', choice: 1, label: 'Yes', sheet: 'k' }, 0)).toMatch(/Plan not approved/);
+    expect(await notTaken(transcript, 'other', q, 0)).toBeUndefined();
+  });
+
+  it('410 when the session ended', async () => {
+    expect(await answerSession(card({ tmuxPane: undefined, tmuxSession: undefined }), { kind: 'dialog', choice: 0, label: 'Yes', sheet: DIALOG_KEY }, 'devdesk', deps(fakeTmux()))).toMatchObject({ status: 410 });
+  });
+});
+
+describe('endSession', () => {
+  it("kills the session's tmux session on its server, as End in the Claude view does", async () => {
+    const t = fakeTmux();
+    const d = deps(t);
+    expect(await endSession(card({ tmuxServer: 'uxlab' }), 'uxlab', d)).toEqual({ status: 200, body: { ok: true } });
+    expect(t.calls).toEqual([['kill-session', '-t', '=cc-main']]);
+    expect(d.servers).toEqual(['uxlab']);
+  });
+
+  it('refuses a parked session and one outside tmux, and says when it is gone already', async () => {
+    const t = fakeTmux({ fail: { 'kill-session': "can't find session: cc-main" } });
+    expect(await endSession(card({ state: 'parked' }), 'devdesk', deps(t))).toMatchObject({ status: 409 });
+    expect(await endSession(card({ tmuxSession: undefined }), 'devdesk', deps(t))).toMatchObject({ status: 409 });
+    expect(t.calls).toEqual([]);
+    expect(await endSession(card(), 'devdesk', deps(t))).toMatchObject({ status: 410 });
+    expect(await endSession(card(), 'devdesk', deps(fakeTmux({ fail: { 'kill-session': 'permission denied' } })))).toMatchObject({ status: 502 });
   });
 });
 
@@ -262,6 +506,49 @@ describe('sessionDetail', () => {
     expect(r.body.screen[0]).toEqual([{ text: '<script>x</script>', fg: 1 }]);
     expect(r.body.prompt).toEqual({ empty: true, dialog: false, working: false, inMode: false, exited: false });
     expect(r.body.ended).toBe(false);
+    expect(r.body.sheet).toBeUndefined();
+    expect(r.body.mode).toBe('auto');
+    expect(r.body.meta).toBeUndefined();
+  });
+
+  it('gives the model, effort and context the transcript and the status line tell', async () => {
+    const transcript = join(tmp, 's1.jsonl');
+    await writeFile(
+      transcript,
+      [
+        JSON.stringify({ type: 'api-request', querySource: 'repl_main_thread', params: { model: 'claude-opus-5-5', output_config: { effort: 'high' } } }),
+        JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5-5', usage: { input_tokens: 10, cache_read_input_tokens: 990 }, content: [{ type: 'text', text: 'Done.' }] } }),
+      ].join('\n'),
+    );
+    const r = await sessionDetail(card({ transcriptPath: transcript }), o, deps(fakeTmux({ capture: `${EMPTY_SCREEN}\n  Opus | Context: 12%` })));
+    expect(r).toMatchObject({ status: 200, body: { meta: { model: 'Opus 5.5', effort: 'high', contextTokens: 1000, contextPct: 12 } } });
+  });
+
+  it('gives the answer sheet of an open dialog, with the tool call it asks about from the transcript', async () => {
+    const transcript = join(tmp, 's1.jsonl');
+    await writeFile(transcript, JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'rm -rf build' } }] } }));
+    const screen = DIALOG_SCREEN.replace(' Do you want', ' Bash command\n rm -rf build\n Do you want');
+    const r = await sessionDetail(card({ transcriptPath: transcript }), o, deps(fakeTmux({ capture: screen })));
+    expect(r).toMatchObject({
+      status: 200,
+      body: { prompt: { dialog: true }, sheet: { kind: 'dialog', title: 'Bash command', prompt: 'Do you want to run this command?', options: [{ label: 'Yes' }, { label: 'No' }], call: { name: 'Bash', arg: 'rm -rf build' } } },
+    });
+  });
+
+  it('reads no dialog off a session starting up but a known one (its trust dialog), and says it starts', async () => {
+    // Claude's welcome screen, before its prompt box shows: a numbered list of its own, no dialog.
+    const welcome = [' ▐▛███▜▌   Claude Code v2.1.337', '─'.repeat(40), ' Tips for getting started', ' 1. Run /init to create a CLAUDE.md file', ' 2. Ask Claude questions about your code'].join('\n');
+    const starting = card({ state: 'unknown', startedAt: o.now - 2000 });
+    const r = await sessionDetail(starting, o, deps(fakeTmux({ capture: welcome })));
+    expect(r).toMatchObject({ status: 200, body: { prompt: { dialog: false }, card: { starting: true, label: 'STARTING…' } } });
+    expect(r.status === 200 && (r.body.sheet ?? r.body.choices)).toBeUndefined();
+    // The same screen once it has run a while: the keys, as before.
+    const later = await sessionDetail(card({ state: 'unknown', startedAt: o.now - 60_000 }), o, deps(fakeTmux({ capture: welcome })));
+    expect(later).toMatchObject({ status: 200, body: { prompt: { dialog: true }, choices: 2 } });
+    expect(later.status === 200 && later.body.card.starting).toBeUndefined();
+    // The trust dialog is known for sure: it shows while starting up.
+    const trust = ['─'.repeat(40), ' Accessing workspace:', ' /w', ' Do you trust the files in this folder?', ' ❯ 1. Yes, I trust this folder', '   2. No, exit'].join('\n');
+    expect(await sessionDetail(starting, o, deps(fakeTmux({ capture: trust })))).toMatchObject({ status: 200, body: { prompt: { dialog: true }, sheet: { kind: 'dialog' } } });
   });
 
   it("gives Claude's spinner as the turn's progress, and no progress at an idle prompt", async () => {
@@ -397,5 +684,33 @@ describe('resumeSession', () => {
     expect(await resumeSession(parked(), ctx({ exists: () => false }), cfg, deps(t))).toMatchObject({ status: 409 });
     expect(await resumeSession(card(), ctx(), cfg, deps(t))).toEqual({ status: 200, body: { id: 's1' } });
     expect(t.calls).toEqual([]);
+  });
+});
+
+describe('readPlan', () => {
+  const plan = (path: string) => [{ id: 'p', name: 'ExitPlanMode', input: { plan: 'old', planFilePath: path } }];
+
+  it('reads a plan file in the plans folder of a Claude config directory', async () => {
+    const dir = join(tmp, '.claude');
+    await mkdir(join(dir, 'plans'), { recursive: true });
+    await writeFile(join(dir, 'plans', 'tidy.md'), '# Plan');
+    expect(await readPlan(plan(join(dir, 'plans', 'tidy.md')), [dir])).toBe('# Plan');
+  });
+
+  it('refuses relative paths, other folders, .. and not .md, links out of the folder, FIFOs, and files over the limit', async () => {
+    const dir = join(tmp, '.claude');
+    const plans = join(dir, 'plans');
+    await mkdir(plans, { recursive: true });
+    const elsewhere = join(tmp, 'etc', '.claude', 'plans');
+    await mkdir(elsewhere, { recursive: true });
+    await writeFile(join(elsewhere, 'x.md'), 'secret');
+    await writeFile(join(tmp, 'secret.md'), 'secret');
+    await symlink(join(tmp, 'secret.md'), join(plans, 'link.md'));
+    execFileSync('mkfifo', [join(plans, 'fifo.md')]);
+    await writeFile(join(plans, 'big.md'), 'x'.repeat(PLAN_MAX_BYTES + 1));
+    await writeFile(join(plans, '..md'), 'dots');
+    for (const p of ['.claude/plans/tidy.md', join(elsewhere, 'x.md'), join(plans, '..', '..', 'secret.md'), join(plans, 'link.md'), join(plans, 'fifo.md'), join(plans, 'big.md'), join(plans, 'nope.txt')]) {
+      expect(await readPlan(plan(p), [dir]), p).toBeUndefined();
+    }
   });
 });

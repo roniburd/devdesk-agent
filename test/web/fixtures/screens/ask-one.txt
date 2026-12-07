@@ -1,0 +1,43 @@
+
+
+❯ Use AskUserQuestion with three questions in one call: (1) Toppings, multi-select: cheese, olives,
+  basil — give each option a description of about 120 characters so it wraps; (2) Size: small,
+  large; (3) Crust: thin, thick. Then say done.
+
+⏺ Declined to answer Claude's questions:
+  ⎿  · Which toppings would you like? (select all that apply) (Cheese / Olives / Basil)
+     · What size would you like? (Small / Large)
+     · What crust would you like? (Thin / Thick)
+
+❯ Now use AskUserQuestion with exactly one single-choice question: which pet (cat, dog).
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☐ Pet
+
+Which pet would you like?
+
+❯ 1. Cat
+     A cat is independent and low-maintenance, happy with a litter box, a few short play sessions a
+     day, and a sunny windowsill. A good fit for smaller homes and busy schedules.
+  2. Dog
+     A dog is social and loyal, needing daily walks, regular training, and more time with its owner.
+     A good fit for active households that can commit to daily exercise and companionship.
+  3. Type something.
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · ↑/↓ to navigate · Esc to cancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

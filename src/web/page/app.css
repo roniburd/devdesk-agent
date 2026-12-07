@@ -120,7 +120,9 @@ button, input, textarea { font: inherit; color: inherit; }
   padding-right: var(--safe-right);
 }
 
-.view-session { height: 100dvh; }
+/* A session is as tall as what shows of the page: with the keyboard up, iOS Safari (and Android Chrome) shrink only the
+ * visual viewport, whose height and offset the page keeps in --vvh and --vvt (composerKit.ts). */
+.view-session { height: var(--vvh, 100dvh); min-height: 0; }
 
 .bar {
   position: sticky;
@@ -198,7 +200,11 @@ button, input, textarea { font: inherit; color: inherit; }
 
 /* ---- List ---- */
 
-.list { padding: 8px 0 calc(24px + var(--safe-bottom)); }
+/* The inbox fills what shows of the page above the new-task bar, and scrolls on its own (app.ts keeps its place). */
+.view-list { height: var(--vvh, 100dvh); min-height: 0; }
+.list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 4px 0 16px; }
+.all-read { margin: 20px var(--pad) 4px; color: var(--muted); font-weight: 600; text-align: center; }
+.show-more { display: flex; width: calc(100% - 2 * var(--pad)); margin: 8px var(--pad) 0; color: var(--muted); }
 
 .group { margin-top: 12px; }
 
@@ -212,11 +218,11 @@ button, input, textarea { font: inherit; color: inherit; }
   font-weight: 700;
   color: var(--muted);
 }
-.group-needs .group-title { color: var(--ink); }
+.group-waiting .group-title, .group-unread .group-title { color: var(--ink); }
 .count { font-weight: 500; }
 
 .cards { background: var(--surface); border-block: 1px solid var(--line); }
-.group-needs .cards { background: var(--needs-wash); }
+.group-waiting .cards { background: var(--needs-wash); }
 
 .card {
   position: relative;
@@ -227,6 +233,10 @@ button, input, textarea { font: inherit; color: inherit; }
   padding: 12px var(--pad) 12px calc(var(--pad) + 4px);
   color: var(--ink);
   text-decoration: none;
+  /* A long press opens the card's actions, not the browser's link menu or a text selection. */
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 .card + .card { border-top: 1px solid var(--line); }
 .card:active { background: var(--raised); }
@@ -261,21 +271,28 @@ button, input, textarea { font: inherit; color: inherit; }
 
 .body { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
 .top { display: flex; align-items: baseline; gap: 8px; }
-.title { flex: 1; min-width: 0; font-weight: 650; font-size: 1.0625rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.title { flex: 0 1 auto; min-width: 0; font-weight: 650; font-size: 1.0625rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The state's label after the name, the time at the end: one line, the name giving way first. */
+.top .label { flex: none; font-size: 0.875rem; white-space: nowrap; }
+.top .ago { flex: none; margin-left: auto; }
+.unread-dot { flex: none; align-self: center; width: 9px; height: 9px; border-radius: 50%; background: var(--ink); }
+.card:not(.unread) .title { font-weight: 600; }
 .ago { font-size: 0.8125rem; color: var(--muted); }
+/* A question waiting a day or more: its age stands out. */
+.ago.ago-old { padding: 1px 7px; border-radius: 999px; background: var(--yellow); color: #1b1300; font-weight: 700; }
 .meta { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 0.875rem; }
 .label { color: var(--tone); font-weight: 600; }
 .feature { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .line {
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 1;
   -webkit-box-orient: vertical;
   overflow: hidden;
   font-size: 0.9375rem;
   color: var(--muted);
   overflow-wrap: anywhere;
 }
-.group-needs .line { color: var(--ink); }
+.group-waiting .line { color: var(--ink); }
 
 .tone-yellow { --tone: var(--yellow); }
 .tone-orange { --tone: var(--orange); }
@@ -286,6 +303,7 @@ button, input, textarea { font: inherit; color: inherit; }
 .tone-dim { --tone: var(--dim); }
 
 .empty { padding: 64px var(--pad); text-align: center; color: var(--muted); }
+.empty-start { min-width: 160px; }
 .empty p { margin: 0 0 20px; font-size: 1.0625rem; }
 
 .notice { margin: 12px var(--pad); color: var(--muted); font-size: 0.9375rem; overflow-wrap: anywhere; }
@@ -295,14 +313,36 @@ button, input, textarea { font: inherit; color: inherit; }
 
 .titles { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 6px 0; }
 .titles .heading { font-size: 1.0625rem; }
+.title-sub { display: flex; align-items: center; gap: 8px; min-width: 0; }
+/* Two lines at most: the name, then the state, the mode and the model, effort and context, which give way (ellipsis). */
+.view-session .title-sub { flex: none; flex-wrap: nowrap; overflow: hidden; }
+/* The mode chip keeps its word; a long state gives way first, then the meta. */
+.view-session .title-sub .state { flex: 0 1 auto; min-width: min(6.5em, 45%); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.view-session .title-sub .state .glyph { flex: none; }
+.view-session .title-sub .state-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.view-session .title-sub .mode-chip { flex: none; }
+.view-session .title-sub .session-meta { flex: 1 1 0; }
+/* With the keyboard up the header is one line: the model and context give way. */
+.keyboard .view-session .session-meta, .tight .view-session .session-meta { display: none; }
+/* Claude's permission mode, from its status line; auto and bypass stand out, as Claude Code colours them. */
+.mode-chip { flex: none; padding: 1px 8px; border-radius: 999px; background: var(--raised); border: 1px solid var(--line); color: var(--muted); font-size: 0.75rem; font-weight: 600; white-space: nowrap; }
+.mode-chip[hidden] { display: none; }
+.mode-chip.mode-auto, .mode-chip.mode-bypass { color: var(--orange); border-color: color-mix(in srgb, var(--orange) 45%, transparent); }
+.mode-chip.mode-plan { color: var(--blue); }
+.session-meta { min-width: 0; color: var(--muted); font-size: 0.8125rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* The session's actions (End session): a tap target of its own at the bar's end. */
+.bar .more { flex: none; min-width: var(--tap); padding: 0; border-color: transparent; background: transparent; font-size: 1.375rem; line-height: 1; color: var(--muted); }
 .state { display: flex; align-items: center; gap: 6px; font-size: 0.8125rem; font-weight: 600; color: var(--tone, var(--muted)); }
 .state .glyph { font-size: 0.875rem; line-height: 16px; }
 
+.tab-bar { flex: none; display: flex; align-items: center; gap: 6px; margin: 10px var(--pad) 0; }
 .tabs {
+  flex: 1;
+  min-width: 0;
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 4px;
-  margin: 10px var(--pad) 0;
+  margin: 0;
   padding: 4px;
   border-radius: 12px;
   background: var(--raised);
@@ -334,12 +374,105 @@ button, input, textarea { font: inherit; color: inherit; }
 .turn-assistant .turn-mark { color: var(--orange); font-size: 0.75rem; line-height: 2; }
 .turn-tool { display: block; margin: -6px 0; padding-left: calc(1.25em + 6px); font-size: 0.8125rem; color: var(--muted); }
 .turn-tool summary { cursor: pointer; padding: 4px 0; list-style-position: inside; }
-.tool-calls { margin: 2px 0 4px; padding-left: 14px; border-left: 2px solid var(--line); list-style: none; font: 0.75rem/1.45 var(--mono); }
+.tool-calls { margin: 0; padding: 0; list-style: none; }
+/* Several calls in a row: their line, then each call indented under it once opened. */
+.tool-group > summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tool-group > .tool-calls { margin: 0 0 4px; padding-left: 12px; border-left: 2px solid var(--line); }
+/* A call: what it did (a path or a command, in monospace), its description under it, and what it returned once opened. */
+.tool-call > details > summary { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; list-style: none; }
+.tool-call > details > summary::-webkit-details-marker { display: none; }
+.tool-call > details > summary::before { content: "▸"; flex: none; color: var(--dim); }
+.tool-call > details[open] > summary::before { content: "▾"; }
+.tool-what { min-width: 0; flex: 0 1 auto; color: var(--ink); font: 0.8125rem/1.4 var(--mono); overflow-wrap: anywhere; }
+.tool-note { flex-basis: 100%; padding-left: 1.1em; color: var(--muted); font-size: 0.8125rem; }
+.tool-body { margin: 2px 0 8px 1.1em; }
+.tool-out { margin: 0; padding: 8px 10px; border-left: 2px solid var(--line); background: var(--raised); color: var(--ink); font: 0.75rem/1.45 var(--mono); white-space: pre; max-height: 24em; overflow: auto; border-radius: 0 8px 8px 0; }
+.tool-out.tool-failed { color: var(--red); }
+.tool-all { min-height: var(--tap-sm); margin-top: 6px; font-size: 0.8125rem; }
+.tool-cut, .tool-empty { margin: 4px 0 0 1.1em; color: var(--muted); font-size: 0.8125rem; }
 .turn-none { display: block; color: var(--muted); }
-/* Under the last turn while Claude works: the ring where a turn's mark sits, then a quiet "Working…". */
-.working { display: flex; align-items: center; gap: 6px; padding: 0 var(--pad) 16px; color: var(--muted); font-size: 0.875rem; --tone: var(--orange); }
-.working[hidden] { display: none; }
-.working .glyph.spin { width: 12px; height: 12px; margin: 0 calc((1.25em - 12px) / 2); flex: none; }
+/* A reply Claude Code queued (sent while it worked), until the transcript has it. */
+.turns-pending { padding-top: 0; }
+.turn-pending { border-style: dashed; opacity: 0.85; }
+.turn-pending .turn-body { display: flex; flex-direction: column; gap: 4px; }
+.pending-note { font-size: 0.8125rem; color: var(--muted); white-space: normal; }
+.pending-stale { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
+.pending-stale .button { min-height: var(--tap-sm); }
+/* Claude Code's own notes (an interrupt) and what a command run in it printed (`/context`): quiet, not anyone's words. */
+.turn-system { display: block; padding-left: calc(1.25em + 6px); color: var(--muted); font-size: 0.8125rem; font-style: italic; }
+.turn-output { display: block; padding-left: calc(1.25em + 6px); }
+.turn-output .turn-body { margin: 0; padding: 8px 10px; border-left: 2px solid var(--line); color: var(--muted); font: 0.75rem/1.45 var(--mono); white-space: pre; max-height: 16em; overflow: auto; }
+.tool-calls .tool-error .tool-what { color: var(--red); }
+.tool-mark { margin-left: 6px; }
+.tool-calls .glyph.spin.tool-mark { width: 9px; height: 9px; border-width: 1.5px; vertical-align: -1px; }
+.turn-system summary { cursor: pointer; }
+.system-detail { margin-top: 6px; padding: 8px 10px; border-left: 2px solid var(--line); font-style: normal; white-space: pre-wrap; max-height: 24em; overflow: auto; }
+/* Where more came at once than the page could fetch: the turns before and after it are not next to each other. */
+.turn-gap { display: block; padding: 4px 0; text-align: center; color: var(--muted); font-size: 0.8125rem; border-top: 1px dashed var(--line); border-bottom: 1px dashed var(--line); }
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
+/* The way to the end while the reader is up the transcript and new turns came in. */
+.panels { position: relative; }
+.panel.transcript { position: relative; }
+.new-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  z-index: 2;
+  transform: translateX(-50%);
+  min-height: var(--tap-sm);
+  padding: 0 16px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--blue);
+  font-size: 0.875rem;
+  font-weight: 600;
+  box-shadow: 0 4px 14px rgb(0 0 0 / 0.16);
+}
+.new-pill[hidden] { display: none; }
+
+/* The status strip over the reply box while Claude works: one line (what runs, for how long, which step); tapped, the
+ * turn's steps above it. */
+.strip { margin: -10px calc(-1 * var(--pad)) 10px; border-bottom: 1px solid var(--line); background: var(--raised); --tone: var(--blue); }
+.strip[hidden] { display: none; }
+.strip-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 var(--pad);
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.strip-line .glyph.spin { width: 12px; height: 12px; flex: none; }
+.strip-text { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 10px; }
+.strip-what { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 0.875rem; }
+.strip-tool .strip-what { font: 0.8125rem/1.4 var(--mono); }
+.strip-meta { flex: none; color: var(--muted); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
+.strip-chevron { flex: none; color: var(--muted); transition: transform 0.15s; }
+.strip.open .strip-chevron { transform: rotate(180deg); }
+.strip-steps { margin: 0; padding: 6px var(--pad); max-height: min(40vh, calc(var(--vvh, 100dvh) * 0.35)); overflow-y: auto; list-style: none; border-bottom: 1px solid var(--line); font: 0.75rem/1.45 var(--mono); }
+.strip-steps[hidden] { display: none; }
+.strip-step { display: grid; grid-template-columns: 14px auto minmax(0, 1fr); align-items: center; gap: 8px; padding: 3px 0; }
+.strip-step .glyph.spin { width: 10px; height: 10px; border-width: 1.5px; }
+.strip-step .step-mark { text-align: center; color: var(--green); }
+.strip-step.step-error .step-mark { color: var(--red); }
+.step-name { font-weight: 600; }
+.step-arg { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); }
+.strip-none { display: block; color: var(--muted); font-family: inherit; }
+.tight .view-session .strip { margin: -6px calc(-1 * var(--pad)) 0; flex: none; }
+.tight .view-session .strip-line { min-height: 32px; }
+
+/* A finger needs 44 px to open a run of tool calls. */
+@media (pointer: coarse) {
+  .turn-tool summary { min-height: 44px; padding: 12px 0; box-sizing: border-box; }
+  .turn-tool { margin: -12px 0; }
+}
 
 /* A reply's Markdown. Headings stay small: they title a part of one reply, not the page. */
 .turn-body > :first-child { margin-top: 0; }
@@ -365,38 +498,93 @@ button, input, textarea { font: inherit; color: inherit; }
 .md-table .md-center { text-align: center; }
 .turn-body a { color: var(--blue); }
 
-.screen { margin: 0 var(--pad) 12px; border-radius: 12px; background: var(--screen-bg); }
-/* The pane is wider than a phone: its lines wrap to the window (spacing kept), and a rule line is clipped instead. */
+/* The Screen tab: the pane at its own width, never wrapped. liveScreen.ts fits the font to the panel's width (down to
+ * 9 px, times the zoom); wider than that, the panel scrolls sideways. A rule (a box-drawing line across the pane) is
+ * clipped to the panel and never makes it wider. The page keeps the reader's place itself (overflow-anchor: none). */
+.screen { margin: 0 var(--pad) 12px; border-radius: 12px; background: var(--screen-bg); overflow: auto; overflow-anchor: none; }
 .term {
-  padding: 12px;
+  width: max-content;
+  min-width: 100%;
+  padding: 12px 10px;
   color: var(--screen-fg);
   font: 0.75rem/1.35 var(--mono);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  white-space: pre;
 }
 .term .row { min-height: 1.35em; }
-.term .row.rule { white-space: pre; overflow: hidden; }
+.term .row.rule { width: 0; min-width: 100%; overflow: hidden; }
+/* Why the Screen tab is not live: muted, on top of the rows while it scrolls. */
+.screen-note { position: sticky; top: 0; left: 0; z-index: 1; margin: 0; padding: 6px 12px; background: color-mix(in srgb, var(--screen-bg) 88%, transparent); color: color-mix(in srgb, var(--screen-fg) 65%, transparent); font-size: 0.8125rem; }
+.screen-note[hidden] { display: none; }
+.term-probe { position: absolute; visibility: hidden; white-space: pre; }
+/* A− and A+ at the tab bar's end while the Screen tab shows: beside the tabs, never over the screen's rows. */
+.screen-zoom { flex: none; display: flex; gap: 4px; }
+.screen-zoom[hidden] { display: none; }
+.zoom-btn { min-width: 44px; min-height: var(--tap-sm); padding: 0 8px; border-radius: 10px; background: var(--raised); font: 700 0.8125rem/1 var(--sans); }
+/* The way back to live after a pause: over the rows' top, as the note is. */
+.screen-paused {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: block;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  font: 700 0.8125rem/1 var(--sans);
+}
+.zoom-btn[disabled] { opacity: 0.45; }
+.screen-paused { color: var(--blue); font-weight: 600; }
+.screen-paused[hidden] { display: none; }
+/* The Screen tab's live dot: the stream is connected. */
+.tab .live-dot { display: inline-block; width: 7px; height: 7px; margin-left: 6px; border-radius: 50%; background: var(--green); vertical-align: 1px; }
+.tab .live-dot[hidden] { display: none; }
 
 /* ---- The dock: reply box or dialog keys ---- */
 
 .dock {
+  position: relative;
   padding: 10px var(--pad) calc(10px + var(--safe-bottom));
   background: var(--surface);
   border-top: 1px solid var(--line);
 }
 .dock .notice { margin: 0 0 10px; }
+/* The dock's notice lies over the end of the transcript, so showing it never moves the dock or what is above it. */
+.dock .dock-notice {
+  position: absolute;
+  left: var(--pad);
+  right: var(--pad);
+  bottom: calc(100% + 8px);
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.14);
+}
+.dock .dock-notice.error { color: var(--red); }
+.notice-text { flex: 1 1 14em; min-width: 0; }
+.notice-action { min-height: var(--tap-sm); padding: 0 12px; font-size: 0.875rem; color: var(--ink); }
 
 .reply { display: flex; flex-direction: column; gap: 8px; }
+/* One line to start with, growing with the text to six (app.ts sets its rows), then it scrolls. */
 .reply-text {
   width: 100%;
   min-height: var(--tap-lg);
-  max-height: 40dvh;
   padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--raised);
   font-size: max(16px, 1rem); /* 16 px or more: iOS doesn't zoom on focus. */
-  resize: vertical;
+  line-height: 1.4;
+  resize: none;
+  overflow-y: auto;
 }
 .reply-text:disabled { opacity: 0.6; }
 .reply-actions { display: flex; gap: 8px; justify-content: flex-end; }
@@ -406,8 +594,33 @@ button, input, textarea { font: inherit; color: inherit; }
 .reply-actions .composer-tools { display: flex; margin: 0; padding: 0; overflow: visible; }
 .reply-actions .interrupt { margin-right: 0; }
 .reply-actions .send { margin-left: auto; }
+/* Keys, next to `/`, and its tray: one row of the keys a phone keyboard lacks (it scrolls sideways when narrow). */
+.keys-toggle { min-width: var(--tap-sm); padding: 0 12px; font-weight: 700; }
+.keys-toggle.on { background: var(--raised); border-color: var(--primary); }
+.key-tray { display: flex; flex-direction: column; gap: 4px; }
+.key-tray[hidden] { display: none; }
+.key-tray-keys { display: flex; gap: 4px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; padding-bottom: 2px; }
+/* A key waiting for its second tap (^C, Shift+Tab into auto mode) says so here, in the tray, not over the screen. */
+.tray-hint { margin: 0; color: var(--orange); font-size: 0.8125rem; font-weight: 600; }
+.tray-hint[hidden] { display: none; }
+/* Each key a full tap wide (44 px), the most used first; the row scrolls sideways on a narrow phone. */
+.tray-key {
+  flex: 1 0 auto;
+  min-width: 44px;
+  min-height: 42px;
+  padding: 0 4px;
+  border-radius: 10px;
+  background: var(--raised);
+  font: 700 0.875rem/1 var(--mono);
+  box-shadow: inset 0 -2px 0 var(--line);
+}
+.tray-key[data-key="Escape"] { color: var(--orange); }
+.tray-key.tray-clear { font-family: var(--sans); font-weight: 600; font-size: 0.8125rem; }
+.tray-key.armed { background: var(--orange); border-color: var(--orange); color: #fff; }
 
 .key-cap { font-family: var(--mono); font-weight: 700; }
+/* Just swapped in (dialog keys for the reply box, or back): taps are ignored for a moment, and the controls say so. */
+.dock-talk.settling .keys, .dock-talk.settling .reply-actions { opacity: 0.55; transition: opacity 0.15s; }
 .key-sub { font-weight: 500; }
 
 .keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
@@ -426,7 +639,232 @@ button, input, textarea { font: inherit; color: inherit; }
 .ended { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; text-align: center; color: var(--muted); }
 .ended strong { color: var(--ink); font-size: 1.0625rem; }
 
-/* ---- The prompt box on top of the list ---- */
+/* ---- The answer sheet: an open question or dialog as choices to tap (sheet.ts) ----
+ * The dock becomes a bottom sheet: its rows scroll, its buttons stay at the bottom, all within the visible area. */
+.keys .show-screen { grid-column: 1 / -1; min-height: 36px; font-size: 0.875rem; color: var(--muted); background: transparent; border-style: dashed; }
+.dock.dock-sheet {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  /* On a short screen (an iPhone SE) it gives way to the header and tabs above it rather than run off the bottom. */
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: calc(var(--vvh, 100dvh) * 0.8);
+  padding-top: 8px;
+  border-top: 0;
+  border-radius: 18px 18px 0 0;
+  box-shadow: 0 -6px 24px rgb(0 0 0 / 0.18);
+}
+.dock-sheet .dock-talk, .sheet-box, .sheet { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.sheet { gap: 10px; }
+.sheet-grab { flex: none; width: 36px; height: 4px; margin: 0 auto; border-radius: 2px; background: var(--line); }
+.sheet-tabs { flex: none; display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; }
+.sheet-tab {
+  flex: none;
+  min-height: 34px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.sheet-tab[aria-selected="true"] { background: var(--ink); border-color: var(--ink); color: var(--surface); }
+.sheet-done { color: var(--green); }
+.sheet-tab[aria-selected="true"] .sheet-done { color: inherit; }
+.sheet-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.sheet-title { margin: 0 0 10px; font-size: 1.0625rem; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
+/* The question stays over the rows, on one line (all of it in its title and to a screen reader). */
+.sheet-question { flex: none; margin: 0; font-size: 1.0625rem; font-weight: 700; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sheet-hint { flex: none; margin: -6px 0 0; color: var(--muted); font-size: 0.8125rem; }
+.sheet-wait { flex-direction: row; align-items: center; gap: 10px; min-height: var(--tap-lg); color: var(--muted); }
+.sheet-rows { display: flex; flex-direction: column; gap: 8px; }
+.sheet-row {
+  position: relative;
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  min-height: var(--tap);
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--raised);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.sheet-row-wrap { border: 1px solid var(--line); border-radius: 12px; background: var(--raised); padding-bottom: 10px; }
+.sheet-row-wrap > .sheet-row { border: 0; background: transparent; padding-bottom: 6px; }
+.sheet-row.sel, .sheet-row-wrap.sel { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, var(--surface)); }
+.sheet-row-wrap.sel > .sheet-row { background: transparent; }
+.sheet-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.sheet-mark { flex: none; position: relative; width: 22px; height: 22px; margin-top: 1px; border: 2px solid var(--muted); background: var(--surface); }
+.sheet-radio { border-radius: 50%; }
+.sheet-checkbox { border-radius: 6px; }
+.sheet-row.sel .sheet-mark { border-color: var(--primary); background: var(--primary); }
+.sheet-row.sel .sheet-radio { box-shadow: inset 0 0 0 4px var(--surface); }
+.sheet-row.sel .sheet-checkbox::after {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 1px;
+  width: 6px;
+  height: 11px;
+  border: solid var(--primary-ink);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+/* A row that answers with one tap: a button, its chevron where a radio would be; the tapped one says Sending…. */
+.sheet-tap { width: 100%; text-align: left; font: inherit; color: inherit; }
+.sheet-tap:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.sheet-go { border: 0; background: transparent; }
+.sheet-go::after { content: "›"; position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font: 700 1.25rem/1 var(--sans); }
+.sheet-tap.sending { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, var(--surface)); }
+.sheet-tap.sending .sheet-go::after { content: ""; inset: 3px; border: 2px solid var(--primary); border-right-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; }
+.sheet-tap[disabled]:not(.sending) { opacity: 0.5; }
+.sheet-sending { color: var(--primary); font-size: 0.8125rem; font-weight: 600; }
+/* A risky row's first tap: it waits for a second one (3 s), saying so. */
+.sheet-tap.armed { border-color: var(--orange); background: color-mix(in srgb, var(--orange) 10%, var(--surface)); }
+.sheet-confirm { color: var(--orange); font-size: 0.8125rem; font-weight: 700; }
+.sheet-input:focus-visible + .sheet-mark { outline: 2px solid var(--focus); outline-offset: 2px; }
+.sheet-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.sheet-label { font-size: 1rem; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+.sheet-desc { color: var(--muted); font-size: 0.8125rem; line-height: 1.35; }
+.sheet-own {
+  display: block;
+  width: calc(100% - 56px);
+  margin: 0 12px 0 44px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  font-size: max(16px, 1rem); /* iOS doesn't zoom on focus. */
+  line-height: 1.4;
+  resize: none;
+  scroll-margin-bottom: 12px;
+}
+.sheet-actions { flex: none; display: flex; flex-wrap: wrap; gap: 8px; }
+.sheet-actions .button { min-height: var(--tap); padding: 0 14px; }
+/* The main button takes what is left, and its own row when that is too little for its label (a narrow phone). */
+.sheet-actions .sheet-primary { flex: 1 1 9.5em; min-width: 0; padding: 0 10px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.sheet-actions .ghost { flex: 0 1 auto; padding: 0 12px; }
+.sheet-actions .ghost { background: var(--surface); }
+.sheet-busy .sheet-body:not(:has(.sending)) { opacity: 0.6; }
+.dock-talk.settling .sheet { opacity: 0.55; transition: opacity 0.15s; }
+.sheet-call { margin: 0 0 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
+.sheet-call-head { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
+.sheet-call-note { color: var(--muted); font-size: 0.8125rem; }
+.sheet-call-arg, .sheet-diff { margin: 6px 0 0; max-height: 10em; overflow: auto; font: 0.78rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-line { display: block; }
+.diff-del { color: var(--red); background: color-mix(in srgb, var(--red) 8%, transparent); }
+.diff-add { color: var(--green); background: color-mix(in srgb, var(--green) 8%, transparent); }
+.sheet-line { margin: 0 0 6px; color: var(--muted); font-size: 0.875rem; overflow-wrap: anywhere; }
+.sheet-prompt { margin: 4px 0 10px; font-weight: 600; }
+/* A question: the transcript stays in sight behind the sheet, quieter. */
+.sheet-open.sheet-asks .panels { opacity: 0.45; }
+/* A plan: its text in the content area, the sheet under it. */
+.panel.plan { padding: 4px var(--pad) 16px; line-height: 1.5; overflow-wrap: anywhere; }
+.sheet-open .dock-sheet:has(.sheet-plan) { max-height: calc(var(--vvh, 100dvh) * 0.6); }
+.turn-answer { color: var(--muted); font-size: 0.8125rem; }
+.turn-answer .turn-mark { font-size: 0.8125rem; }
+.answer-line + .answer-line { margin-top: 2px; }
+
+/* ---- The new-task bar under the list, and the sheet it opens ---- */
+
+.list-foot {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px var(--pad) calc(8px + var(--safe-bottom));
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+}
+.newtask-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: var(--tap-lg);
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: max(16px, 1rem);
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.newtask-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.newtask-text.draft { color: var(--ink); }
+.newtask-row { display: flex; gap: 8px; }
+.newtask-row .newtask-bar { flex: 1; min-width: 0; }
+/* The folder: a button of its own beside the bar, which opens the sheet on its folder picker. */
+.newtask-folder {
+  flex: none;
+  max-width: 40%;
+  min-height: var(--tap-lg);
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  font-weight: 600;
+  font-size: 0.9375rem;
+  touch-action: manipulation;
+}
+.newtask-folder[hidden] { display: none; }
+.newtask-folder::after { content: " ▾"; color: var(--muted); font-size: 0.75rem; }
+.newtask-status { margin: 0; color: var(--muted); font-size: 0.875rem; }
+
+/* A sheet over the page: at the bottom of what shows of it (above the keyboard), over a backdrop that closes it. */
+.layer {
+  position: fixed;
+  top: var(--vvt, 0px);
+  left: 0;
+  right: 0;
+  height: var(--vvh, 100dvh);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+.layer-backdrop { position: absolute; inset: 0; background: rgb(0 0 0 / 0.38); }
+.bsheet {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-height: calc(var(--vvh, 100dvh) - 24px - var(--safe-top));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px var(--pad) calc(14px + var(--safe-bottom));
+  background: var(--surface);
+  border-radius: 16px 16px 0 0;
+  box-shadow: 0 -6px 24px rgb(0 0 0 / 0.18);
+}
+.keyboard .bsheet { padding-bottom: 10px; }
+.bsheet-head { padding: 0 2px 4px; }
+.bsheet-bar { display: flex; align-items: center; gap: 8px; }
+.bsheet-bar .bsheet-title { flex: 1; }
+.bsheet-title { margin: 0; font-size: 1.0625rem; font-weight: 700; overflow-wrap: anywhere; }
+.bsheet-sub, .bsheet-note, .bsheet-text { margin: 2px 0 0; color: var(--muted); font-size: 0.9375rem; }
+.bsheet-text { color: var(--ink); }
+.bsheet-error { margin: 0; color: var(--red); font-weight: 500; }
+.bsheet-button { width: 100%; }
+.bsheet-danger { color: var(--red); }
+.bsheet-cancel { color: var(--muted); }
+.bsheet-close { flex: none; min-width: 0; padding: 0 12px; border-color: transparent; background: transparent; color: var(--muted); }
+.bsheet .composer { padding: 0; border: 0; background: transparent; }
+
+/* ---- The new-task composer ---- */
 
 .composer {
   display: flex;
@@ -512,7 +950,8 @@ button, input, textarea { font: inherit; color: inherit; }
   padding: 0 var(--pad);
 }
 .composer-tools::-webkit-scrollbar { display: none; }
-.composer:not(.open):not(:focus-within) .composer-tools { display: none; }
+/* app.ts opens the box on focus and closes it only once a tap elsewhere has landed (not on blur, which moves Start). */
+.composer:not(.open) .composer-tools { display: none; }
 .pill {
   position: relative;
   flex: none;
@@ -543,9 +982,11 @@ button, input, textarea { font: inherit; color: inherit; }
 .slash-button { justify-content: center; min-width: var(--tap-sm); padding: 0 12px; font: 700 1rem/1 var(--mono); cursor: pointer; }
 .slash-button::after { content: none; }
 
-/* The `/` menu: in the flow under the prompt, so nothing covers it on a phone with the keyboard up. */
+/* The `/` menu: in the flow under the prompt, so nothing covers it on a phone with the keyboard up. Its height is a part
+ * of what shows of the page (three rows at least), so Send stays on screen. */
 .slash-menu {
-  max-height: min(45dvh, 360px);
+  max-height: clamp(calc(3 * var(--tap)), calc(var(--vvh, 100dvh) * 0.35), 360px);
+  min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   border: 1px solid var(--line);
@@ -584,7 +1025,102 @@ button, input, textarea { font: inherit; color: inherit; }
 @media (max-width: 899.98px) {
   .shell.has-session .pane-list,
   .shell:not(.has-session) .pane-detail { display: none; }
+  /* A session is fixed to what shows of the page, so iOS scrolling the page to the focused box cannot push the bar off. */
+  html.session-open, html.session-open body { height: 100%; overflow: hidden; overscroll-behavior: none; }
+  .shell.has-session .view-session { position: fixed; top: var(--vvt, 0px); left: 0; right: 0; }
+  /* The list too: it scrolls inside, over the new-task bar, so iOS scrolling the page cannot push the bar off. */
+  html:not(.session-open), html:not(.session-open) body { height: 100%; overflow: hidden; overscroll-behavior: none; }
+  .shell:not(.has-session) .view-list { position: fixed; top: var(--vvt, 0px); left: 0; right: 0; }
 }
+
+/* ---- The keyboard is up, or a phone lies on its side: the transcript keeps the room ----
+ * The header goes to one line, the tabs go (with the keyboard) or shrink (on its side), the dock tightens. */
+.keyboard .view-session .tab-bar { display: none; }
+.keyboard .view-session .bar { min-height: calc(40px + var(--safe-top)); }
+.keyboard .view-session .titles { flex-direction: row; align-items: baseline; gap: 8px; padding: 0; }
+.keyboard .view-session .titles .heading { flex: 0 1 auto; font-size: 1rem; }
+.keyboard .view-session .state { flex: none; }
+.keyboard .view-session .back { min-height: 36px; }
+.keyboard .view-session .panels { padding-top: 4px; }
+/* The keyboard covers the home indicator: no room kept for it. */
+.keyboard .view-session .dock { padding-top: 8px; padding-bottom: 8px; }
+.keyboard .view-session .reply { gap: 6px; }
+/* Six lines would take most of what shows above the keyboard: the box scrolls sooner. */
+.keyboard .view-session .reply-text { max-height: calc(var(--vvh, 100dvh) * 0.3); }
+@media (orientation: landscape) and (max-height: 520px) {
+  .view-session .bar { min-height: calc(40px + var(--safe-top)); }
+  .view-session .titles { flex-direction: row; align-items: baseline; gap: 8px; padding: 0; }
+  .view-session .titles .heading { flex: 0 1 auto; font-size: 1rem; }
+  .view-session .state { flex: none; }
+  .view-session .back { min-height: 36px; }
+  .view-session .tab-bar { margin-top: 4px; }
+  .view-session .tabs { padding: 2px; }
+  .view-session .tab { min-height: 30px; }
+  .view-session .panels { padding-top: 4px; }
+  .view-session .dock { padding-top: 6px; padding-bottom: calc(6px + var(--safe-bottom)); }
+  .view-session .reply { gap: 6px; }
+  .view-session .key { min-height: 40px; }
+}
+
+/* ---- Little of the page shows (`tight`: under 460 px, with the keyboard up or on its side) ----
+ * The dock never takes more than 60% of it and Send always shows: the reply box is one row (`/`, the text, Esc, Send),
+ * the `/` menu above it shrinks to what is left (it scrolls), the notice is one line inside the dock (the menu takes
+ * its place while open), and the dialog keys are one row. */
+.tight .view-session .bar { min-height: calc(40px + var(--safe-top)); }
+.tight .view-session .titles { flex-direction: row; align-items: baseline; gap: 8px; padding: 0; }
+.tight .view-session .titles .heading { flex: 0 1 auto; font-size: 1rem; }
+.tight .view-session .state { flex: none; }
+.tight .view-session .back { min-height: 36px; }
+.tight .view-session .tab-bar { margin-top: 4px; }
+.tight .view-session .tabs { padding: 2px; }
+.tight .view-session .tab { min-height: 30px; }
+.tight .view-session .panels { padding-top: 4px; }
+.tight .view-session .dock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: calc(var(--vvh, 100dvh) * 0.6);
+  padding-top: 6px;
+  padding-bottom: calc(6px + var(--safe-bottom));
+}
+.tight.keyboard .view-session .dock { padding-bottom: 6px; }
+.tight .view-session .dock-talk { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.tight .view-session .reply {
+  flex: 0 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+  grid-template-rows: minmax(0, auto) auto auto;
+  align-items: end;
+  gap: 0 6px;
+}
+/* What the dock may take, less the reply's row (48), its paddings (12) and the gap (6): one row at least, and it scrolls. */
+.tight .view-session .reply .slash-menu { grid-row: 1; grid-column: 1 / -1; max-height: max(36px, calc(var(--vvh, 100dvh) * 0.6 - 66px)); min-height: 0; margin-bottom: 6px; overflow-y: auto; }
+.tight .view-session .key-tray { grid-row: 2; grid-column: 1 / -1; margin-bottom: 6px; }
+.tight .view-session .reply-text { grid-row: 3; grid-column: 3; min-height: var(--tap); max-height: max(var(--tap), calc(var(--vvh, 100dvh) * 0.25)); padding: 10px 12px; }
+.tight .view-session .reply-actions { display: contents; }
+.tight .view-session .reply-actions .composer-tools { grid-row: 3; grid-column: 1; }
+.tight .view-session .reply-actions .keys-toggle { grid-row: 3; grid-column: 2; padding: 0 10px; }
+.tight .view-session .reply-actions .interrupt { grid-row: 3; grid-column: 4; min-width: 0; padding: 0 12px; }
+.tight .view-session .reply-actions .interrupt .key-sub { display: none; }
+.tight .view-session .reply-actions .send { grid-row: 3; grid-column: 5; min-width: 72px; margin: 0; padding: 0 14px; }
+.tight .view-session .dock .dock-notice {
+  position: static;
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 8px;
+  padding: 2px 2px 2px 10px;
+  box-shadow: none;
+  border-radius: 10px;
+  background: var(--raised);
+  font-size: 0.8125rem;
+}
+.tight .view-session .notice-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tight .view-session .notice-action { flex: none; min-height: 30px; padding: 0 10px; font-size: 0.8125rem; }
+.tight .view-session .dock:has(.slash-menu:not([hidden])) .dock-notice { display: none; }
+.tight .view-session .keys { grid-template-columns: repeat(8, 1fr); gap: 6px; }
+.tight .view-session .key { min-height: 40px; font-size: 1.0625rem; }
+.tight .view-session .key.arrow { font-size: 1.25rem; }
 
 /* ---- Wider screens and fine pointers ----
  * Width sets the column; the pointer sets the density. A tablet keeps phone-sized targets in a wider column, and a
@@ -592,14 +1128,16 @@ button, input, textarea { font: inherit; color: inherit; }
 
 @media (min-width: 600px) {
   .view { max-width: var(--column); margin: 0 auto; }
+  .bsheet { max-width: var(--column); margin: 0 auto; }
 }
 @media (min-width: 900px) {
   :root { --pad: 20px; }
-  .shell { display: grid; grid-template-columns: minmax(340px, 32%) minmax(0, 1fr); height: 100dvh; }
-  .pane { min-width: 0; height: 100dvh; overflow: auto; overscroll-behavior: contain; }
+  .shell { display: grid; grid-template-columns: minmax(340px, 32%) minmax(0, 1fr); height: var(--vvh, 100dvh); }
+  .pane { min-width: 0; height: var(--vvh, 100dvh); overflow: auto; overscroll-behavior: contain; }
   .pane-list { border-right: 1px solid var(--line); }
   .pane .view { max-width: none; margin: 0; }
-  .pane-list .view { min-height: 100%; }
+  .pane-list { overflow: hidden; }
+  .pane-list .view { height: 100%; min-height: 0; }
   .pane-detail .view { height: 100%; min-height: 0; }
   /* The list is right there: no way back to it needed. */
   .pane-detail .back { display: none; }
@@ -630,7 +1168,7 @@ button, input, textarea { font: inherit; color: inherit; }
   .folder-pick { border-radius: 10px; font-size: 0.9375rem; }
   .composer .start { min-width: 80px; }
   /* A laptop has room: the pills always show, and the menu rows are one line. */
-  .composer:not(.open):not(:focus-within) .composer-tools { display: flex; }
+  .composer:not(.open) .composer-tools { display: flex; }
   .composer-tools { flex-wrap: wrap; overflow: visible; margin: 0; padding: 0; }
   .pill { font-size: 0.8125rem; }
   .slash-row { min-height: 0; padding: 5px 10px; }
@@ -640,62 +1178,15 @@ button, input, textarea { font: inherit; color: inherit; }
   .reply-actions .send { min-width: 88px; }
 }
 
-/* ---- Settings gear and the experimental terminal ---- */
-
-.bar .gear { min-height: var(--tap-sm); min-width: var(--tap-sm); padding: 0; font-size: 1.25rem; text-decoration: none; color: var(--ink); }
-
-.term-panel { position: relative; display: flex; flex-direction: column; background: var(--screen-bg); }
-.xterm-host { flex: 1; min-height: 0; padding: 4px 2px 0 6px; }
-.term-status {
-  position: absolute;
-  left: var(--pad);
-  right: var(--pad);
-  bottom: 12px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: var(--surface);
-  box-shadow: 0 4px 18px rgb(0 0 0 / 0.3);
-}
-.term-status .notice { flex: 1; margin: 0; }
-.term-dock { padding-top: 8px; padding-bottom: calc(8px + var(--safe-bottom)); }
-.term-keys { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
-.tkey {
-  min-height: 42px;
-  padding: 0;
-  border-radius: 10px;
-  background: var(--raised);
-  font: 700 0.9375rem/1 var(--mono);
-  box-shadow: inset 0 -2px 0 var(--line);
-}
-.tkey.on { background: var(--primary); border-color: var(--primary); color: var(--primary-ink); }
-.tkey.wide { grid-column: span 1; }
-/* ---- Settings ---- */
-
-.settings-form { padding: 12px var(--pad); }
-.setting { margin: 0; padding: 0; border: 0; min-width: 0; }
-.setting-label { padding: 0; margin-bottom: 8px; font-weight: 700; }
-.setting-options { display: flex; flex-direction: column; gap: 8px; }
-.setting-option {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--surface);
-  cursor: pointer;
-}
-.setting-option:has(input:checked) { background: var(--raised); border-color: var(--primary); }
-.setting-option input { margin: 3px 0 0; flex: none; accent-color: var(--primary); }
-.setting-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.setting-name { font-weight: 600; }
-.setting-hint { color: var(--muted); font-size: 0.875rem; }
-.settings-form .notice { margin: 12px 0 0; }
-.settings-actions { display: flex; justify-content: flex-end; margin-top: 16px; }
-
 /* A parked session being resumed: its view takes the place of this host once it runs again. */
 .view-host { display: contents; }
 .group-parked .card { opacity: 0.8; }
+
+/* The answer sheet with the keyboard up, or on a short screen: it takes what shows under the header, so the field typed
+ * into and the button that sends it stay in sight; the transcript gives way. */
+.keyboard .view-session .dock.dock-sheet,
+.tight .view-session .dock.dock-sheet { max-height: calc(var(--vvh, 100dvh) - 44px - var(--safe-top)); border-radius: 0; box-shadow: none; border-top: 1px solid var(--line); }
+.keyboard .view-session .sheet-grab, .tight .view-session .sheet-grab { display: none; }
+.keyboard .view-session .sheet, .tight .view-session .sheet { gap: 8px; }
+.keyboard .view-session .sheet-row, .tight .view-session .sheet-row { min-height: 40px; padding-top: 8px; padding-bottom: 8px; }
+.keyboard .view-session .sheet-desc { display: none; }

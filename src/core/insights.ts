@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isFiniteNumber, parseObject, positiveNumber } from './json';
 import { isInjectedPrompt, type SessionCard } from './sessions';
-import { clip } from './text';
+import { clip, unwrapPasted } from './text';
 
 /**
  * DevDesk's Haiku insights: a small model reads the end of a session's transcript and says what Claude is doing, where
@@ -227,15 +227,19 @@ export function toolLine(block: Record<string, unknown>): string {
 
 /** The user's own words in a user line (not tool results, not slash command wrappers); empty otherwise. */
 export function promptText(content: unknown): string {
-  if (typeof content === 'string') return content.trim().startsWith('<') || isInjectedPrompt(content) ? '' : content.trim();
+  if (typeof content === 'string') {
+    // A pasted prompt (several lines) comes wrapped in `<pasted_content>`: the user's words, unwrapped, not a wrapper.
+    const text = unwrapPasted(content);
+    return text.startsWith('<') || isInjectedPrompt(text) ? '' : text;
+  }
   if (!Array.isArray(content)) return '';
   if (content.some((b) => b && typeof b === 'object' && (b as { type?: unknown }).type === 'tool_result')) return '';
   const text = content
     .filter((b) => b && typeof b === 'object' && (b as { type?: unknown }).type === 'text')
     .map((b) => String((b as { text?: unknown }).text ?? ''))
-    .join('\n')
-    .trim();
-  return isInjectedPrompt(text) ? '' : text;
+    .join('\n');
+  const unwrapped = unwrapPasted(text);
+  return isInjectedPrompt(unwrapped) ? '' : unwrapped;
 }
 
 /**

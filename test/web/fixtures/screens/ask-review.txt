@@ -1,0 +1,45 @@
+
+     Context
+
+     Add a small text file, greet.txt, containing a greeting.
+
+     Steps
+
+     1. Create greet.txt in the project root (/home/dev/project).
+     2. Set its contents to hello followed by a newline.
+     3. Verify by reading the file back.
+
+⏺ Write(greet.txt)
+  ⎿  Wrote 1 line to greet.txt
+      1 hello
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ Created greet.txt in the project root with the contents hello plus a trailing newline, and read it
+  back to confirm.
+
+  I used "hello" rather than "hi", following your correction during plan review.
+
+✻ Worked for 17s · done 3:26 PM
+
+❯ Use AskUserQuestion with exactly one multi-select question: which colors do I like (red, green,
+  blue).
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☒ Colors  ✔ Submit  →
+
+Review your answers
+
+ ● Which colors do you like?
+   → Blue, purple
+
+❯ 1. Submit answers
+  2. Cancel
+
+
+
+
+
+
+──────────────────────────────────────────────────────────────────────────────────── add-greet-txt ─
+

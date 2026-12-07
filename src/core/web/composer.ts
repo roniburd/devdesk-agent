@@ -31,6 +31,12 @@ export function webModels(claude: ClaudeConfig, listing: CliListing | undefined)
   return modelChoices(claude.models ?? [], listing?.models);
 }
 
+/** The value a mode's arguments give `flag` (`--model haiku`, `--model=haiku`); undefined when they give none. */
+export function argValue(args: string, flag: string): string | undefined {
+  const m = new RegExp(`(?:^|\\s)${flag}(?:=|\\s+)([^\\s'"]+)`).exec(args);
+  return m?.[1];
+}
+
 /**
  * What the box offers for one folder: the CLI's commands (when it answered) with what the folders hold that it lacks,
  * and the built-ins with their categories; internal commands left out. `listing` is still pending: the page asks again.
@@ -50,7 +56,11 @@ export function composerResponse(o: { claude: ClaudeConfig; listing: CliListing 
       ...(c.hidden ? { hidden: true } : {}),
     })),
     models: webModels(o.claude, o.listing),
-    modes: modes.map((m) => ({ name: m.name, description: m.description ?? m.args })),
+    modes: modes.map((m) => {
+      const model = argValue(m.args, '--model');
+      const effort = argValue(m.args, '--effort');
+      return { name: m.name, description: m.description ?? m.args, ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+    }),
     defaultMode: defaultModeName(o.claude, modes),
     ...(plan ? { planMode: plan.name } : {}),
     listing: o.pending,

@@ -109,6 +109,8 @@ export interface SessionCard {
   crashed?: boolean;
   /** The name Claude Code shows for the session (a /rename, a job name, or Claude's own title); see `claudeTitle`. */
   name?: string;
+  /** The conversation's first prompt, from its transcript (`userPrompt`): what the web page names a session by when nothing else does. */
+  firstPrompt?: string;
   /** Claude's latest recap of the session, and when it wrote it. */
   summary?: string;
   summaryAt?: number;

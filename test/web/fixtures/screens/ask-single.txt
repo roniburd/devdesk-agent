@@ -1,0 +1,20 @@
+
+❯ Use the AskUserQuestion tool to ask me two questions in one call: which language to greet in
+  (English, Spanish, French) and, multi-select, which toppings I like (cheese, olives, basil,
+  mushrooms). Then greet me.
+────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☐ Language  ☐ Toppings  ✔ Submit  →
+
+Which language should I greet you in?
+
+❯ 1. English
+     Greet in English
+  2. Spanish
+     Greet in Spanish
+  3. French
+     Greet in French
+  4. Type something.
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  5. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel

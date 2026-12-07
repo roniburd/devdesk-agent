@@ -5,7 +5,7 @@ import { endKindOf, hitLimit, type SessionCard, type SessionState, type WaitKind
 import { STATE_INFO } from './sessionStates';
 import { LOOKS, type StateLook } from './stateLooks';
 import { DEFAULT_SERVER } from './tmux';
-import { oneLine, truncate } from './text';
+import { oneLine, promptLine, truncate } from './text';
 
 export interface CardView {
   id: string;
@@ -14,7 +14,7 @@ export interface CardView {
   hasWorktree: boolean;
   /**
    * A name the user gave (/rename), else DevDesk's few-word Haiku title, else Claude Code's own name for the session,
-   * else the last prompt, else a fallback that still tells sessions apart.
+   * else the conversation's first prompt, else the last prompt, else a fallback that still tells sessions apart.
    */
   title: string;
   /** The last prompt, when the title is something else. */
@@ -81,7 +81,12 @@ export type CardTitleMode = 'objective' | 'latest';
 export interface CardTitles {
   /** A name: one the user gave (/rename), else DevDesk's few-word Haiku title, else Claude Code's own; '' without one. */
   name: string;
-  /** The Claude view's title (not truncated): the name, else the last prompt, else a fallback that tells sessions apart. */
+  /**
+   * The Claude view's and the web page's title (not truncated), which stays put once shown: a name the user gave
+   * (/rename), else DevDesk's Haiku title, else the conversation's first prompt (`firstPrompt`, which stays while the
+   * conversation goes on), else Claude Code's own title (which it changes as the conversation goes), else the last
+   * prompt, else a fallback that tells sessions apart.
+   */
   title: string;
   /** The board's title for the latest prompt: Haiku's title (unless the user named the session), else `title` truncated. */
   latest: string;
@@ -91,12 +96,18 @@ export interface CardTitles {
 
 /** A card's titles (see `CardTitles`); `mode` only decides `objective`. */
 export function cardTitles(card: SessionCard, mode: CardTitleMode = 'latest'): CardTitles {
-  const prompt = card.prompt ? oneLine(card.prompt) : '';
+  const prompt = card.prompt ? promptLine(card.prompt) : '';
   const given = card.name ? oneLine(card.name) : '';
   const name = (card.nameByUser && given) || (card.insightTitle ? oneLine(card.insightTitle) : '') || given;
-  const title = name || prompt || (card.cwd ? `Claude in ${basename(card.cwd)}` : card.tmuxSession ?? 'Claude');
+  const first = card.firstPrompt ? promptLine(card.firstPrompt) : '';
+  const where = card.cwd ? `Claude in ${basename(card.cwd)}` : card.tmuxSession ?? 'Claude';
+  // Stable once shown: Claude Code retitles a conversation as it goes (its ai-title), so its own name comes after the
+  // first prompt, which never changes; only a /rename or DevDesk's title replaces that.
+  const chosen = (card.nameByUser && given) || (card.insightTitle ? oneLine(card.insightTitle) : '');
+  const title = chosen || first || given || prompt || where;
   const userNamed = !!(card.nameByUser && card.name);
-  const latest = card.insightTitle && !userNamed ? card.insightTitle : truncate(title, TITLE_MAX);
+  // The board's latest mode names the latest prompt, not the first.
+  const latest = card.insightTitle && !userNamed ? card.insightTitle : truncate(name || prompt || where, TITLE_MAX);
   const objective = mode === 'objective' && card.insightObjective && !userNamed ? card.insightObjective : undefined;
   return { name, title, latest, ...(objective ? { objective } : {}) };
 }
@@ -130,8 +141,8 @@ const TITLE_MAX = 120;
 export function cardView(card: SessionCard, now: number, vscodeServer?: string): CardView {
   const inTmux = !!card.tmuxPane;
   const location = [tmuxLabel(card, vscodeServer), where(card)].filter(Boolean).join(' · ');
-  const prompt = card.prompt ? oneLine(card.prompt) : '';
-  const { name, title } = cardTitles(card);
+  const prompt = card.prompt ? promptLine(card.prompt) : '';
+  const { title } = cardTitles(card);
   const ago = (at: number | undefined) => timeAgo(at, now);
   const summaryAgo = ago(card.summaryAt);
   const times = [card.startedAt !== undefined ? `Started ${ago(card.startedAt)}` : '', card.updatedAt !== undefined ? `active ${ago(card.updatedAt)}` : '']
@@ -142,7 +153,7 @@ export function cardView(card: SessionCard, now: number, vscodeServer?: string):
     worktree: card.featureName ?? 'no worktree',
     hasWorktree: !!card.featureName,
     title: truncate(title, TITLE_MAX),
-    prompt: name && prompt ? truncate(prompt, 300) : '',
+    prompt: prompt && prompt !== title ? truncate(prompt, 300) : '',
     summary: card.summary ? `${truncate(oneLine(card.summary), 500)}${summaryAgo ? ` (${summaryAgo})` : ''}` : '',
     times: times.charAt(0).toUpperCase() + times.slice(1),
     location,

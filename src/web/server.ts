@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { SessionCard } from '../core/sessions';
 import { existsSync } from 'node:fs';
-import { type ActionDeps, type ActionResult, featureOf, pressKey, resumeSession, sendText, sessionDetail, startSession } from '../core/web/actions';
+import { type ActionDeps, type ActionResult, answerSession, endSession, featureOf, pressKey, resumeSession, sendText, sessionDetail, startSession } from '../core/web/actions';
 import { readClaudeRegistries } from '../core/sessionCards';
 import { STATE_INFO } from '../core/sessionStates';
 import { processAlive } from '../core/sessions';
@@ -9,8 +9,10 @@ import { composerResponse, webModels } from '../core/web/composer';
 import type { ComposerCache } from '../core/web/composerCache';
 import type { AccessKeys } from '../core/web/cfAccess';
 import { answeredPublicHost, authorize, crossSiteRequest, deniedPage, hostAllowed, mutationCheck, SECURITY_HEADERS } from '../core/web/auth';
-import { webCards, webFolders, webProjects, type WebView } from '../core/web/cards';
-import { readFile } from 'node:fs/promises';
+import { LaunchMemo } from '../core/web/launches';
+import { cardById, webCards, webFolders, webProjects, type WebView } from '../core/web/cards';
+import { mkdir, readFile } from 'node:fs/promises';
+import { writeFileAtomic } from '../core/atomicWrite';
 import type { DaemonConfig } from '../core/web/config';
 import { pollLoop } from '../core/web/pollLoop';
 import { RequestTimings, stepTimer, TIMINGS_SUMMARY_MS } from '../core/web/timings';
@@ -18,22 +20,22 @@ import {
   isMutating,
   MAX_BODY_BYTES,
   parseKeyBody,
+  parseAnswerBody,
   parseNewSessionBody,
+  parseReadBody,
   parseRoute,
   parseSendBody,
-  parseTermInputBody,
-  parseTermResizeBody,
   type Route,
 } from '../core/web/routes';
 import type { SessionSnapshot } from '../core/web/snapshot';
-import { parseWebSeen, webSeenPath, webUnread } from '../core/web/webState';
+import { parseWebSeen, webSeenPath } from '../core/web/webState';
+import { WebReadStore, webReadPath } from '../core/web/webRead';
 import type { CardsResponse, ErrorCode, ErrorResponse, ResumeResponse } from '../core/web/types';
 import type { PageAssets } from './pageAssets';
-import { TerminalHub } from './terminal';
+import { ScreenHub, type ScreenSetup } from './screenStream';
 import { claudeGone } from '../core/sessionSend';
 import { isPaneId, paneTarget, tmuxTargetGone } from '../core/tmux';
-import { termSizeOf } from '../core/web/terminal';
-import type { FoldersResponse, ProjectsResponse, SettingsResponse } from '../core/web/types';
+import type { FoldersResponse, ProjectsResponse, ScreenEnd, ScreenFrame } from '../core/web/types';
 
 /**
  * The web access HTTP server: `node:http` on 127.0.0.1 only, wired to the web core. Every request, the page's assets
@@ -62,6 +64,8 @@ export interface WebServerOptions {
   resumeWaitMs?: number;
   /** How often the request timings' summary goes to the log (TIMINGS_SUMMARY_MS). */
   timingsSummaryMs?: number;
+  /** For tests: the screen streams' timings and tmux process (ScreenSetup). */
+  screen?: Pick<ScreenSetup, 'idleMs' | 'debounceMs' | 'pollMs' | 'spawn'>;
 }
 
 /** How long a resume waits for its session to run again before it answers anyway. */
@@ -74,8 +78,8 @@ export interface WebServer {
   close(): Promise<void>;
   /** SSE clients (the poll runs while > 0). */
   readonly clients: number;
-  /** Open experimental terminals. */
-  readonly terminals: number;
+  /** Open screen streams (the live Screen tab). */
+  readonly screens: number;
 }
 
 /** A comment line on the event stream this often keeps proxies from closing it. */
@@ -85,7 +89,7 @@ const JSON_TYPE = 'application/json; charset=utf-8';
 const HTML_TYPE = 'text/html; charset=utf-8';
 const JS_TYPE = 'text/javascript; charset=utf-8';
 const CSS_TYPE = 'text/css; charset=utf-8';
-const ASSET_TYPES = { html: HTML_TYPE, js: JS_TYPE, css: CSS_TYPE, termJs: JS_TYPE, termCss: CSS_TYPE } as const;
+const ASSET_TYPES = { html: HTML_TYPE, js: JS_TYPE, css: CSS_TYPE } as const;
 const SSE_HEADERS = { 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no', Connection: 'keep-alive' } as const;
 
 const CODES: Readonly<Record<number, ErrorCode>> = {
@@ -126,14 +130,25 @@ function readBody(req: IncomingMessage): Promise<string> {
 
 export function createWebServer(o: WebServerOptions): WebServer {
   const { config, snapshot, actions, page, log } = o;
-  const sse = new Set<ServerResponse>();
-  const terminals = new TerminalHub({
+  /** The event stream's clients, with the user each one is (their read marks differ). */
+  const sse = new Map<ServerResponse, string>();
+  const reads = new WebReadStore({
+    read: () => readFile(webReadPath(config.webDir), 'utf8'),
+    write: async (text) => {
+      await mkdir(config.webDir, { recursive: true });
+      await writeFileAtomic(webReadPath(config.webDir), text);
+    },
+  });
+  const screens = new ScreenHub({
     bin: config.tmux.bin,
     ...(config.tmux.configFile ? { configFile: config.tmux.configFile } : {}),
     configServer: config.tmux.server,
     log,
+    run: (server, args) => actions.tmux(server)(args),
+    ...o.screen,
   });
-  let lastSent: string | undefined;
+  /** What each user's streams were sent last. */
+  const lastSent = new Map<string, string>();
   let ping: NodeJS.Timeout | undefined;
   let cached: { at: number; cards: SessionCard[] } | undefined;
   const timings = new RequestTimings();
@@ -147,27 +162,37 @@ export function createWebServer(o: WebServerOptions): WebServer {
   }, o.timingsSummaryMs ?? TIMINGS_SUMMARY_MS);
   summaryTimer.unref();
 
+  /** The sessions this daemon started: their cards know their prompt and start time before Claude's files do. */
+  const launches = new LaunchMemo();
+  const snapshotCards = async () => {
+    const cards = await snapshot.cards();
+    launches.apply(cards, Date.now());
+    return cards;
+  };
   /** Cards for GETs: a snapshot at most pollMs old (Decision 6). */
   const recentCards = async () => {
     const now = Date.now();
     if (cached && now - cached.at < config.pollMs) return cached.cards;
-    const cards = await snapshot.cards();
+    const cards = await snapshotCards();
     cached = { at: Date.now(), cards };
     return cards;
   };
   /** Cards for actions: a fresh snapshot, so an action only reaches a session that is live and in scope now. */
   const freshCards = async () => {
-    const cards = await snapshot.cards();
+    const cards = await snapshotCards();
     cached = { at: Date.now(), cards };
     return cards;
   };
-  /** What the Claude view goes by: its read marks (seen.json, from the extension) and the idle and stuck limits. */
-  const view = async (cards: readonly SessionCard[]): Promise<WebView> => {
+  /**
+   * What the list goes by: what `user` has not read (the Claude view's marks in seen.json, from the extension, and the
+   * user's own on the page, in read.json) and the idle and stuck limits.
+   */
+  const view = async (cards: readonly SessionCard[], user: string): Promise<WebView> => {
     const seen = parseWebSeen(await readFile(webSeenPath(config.webDir), 'utf8').catch(() => ''));
-    return { now: Date.now(), stuckMs: config.stuckMs, idleMs: config.idleMs, unread: webUnread(seen, cards), ...config.sort };
+    return { now: Date.now(), stuckMs: config.stuckMs, idleMs: config.idleMs, unread: await reads.unread(user, seen, cards), ...config.sort };
   };
-  const cardsResponse = async (cards: readonly SessionCard[]): Promise<CardsResponse> => {
-    const [v, projects] = await Promise.all([view(cards), snapshot.projects()]);
+  const cardsResponse = async (cards: readonly SessionCard[], user: string): Promise<CardsResponse> => {
+    const [v, projects] = await Promise.all([view(cards, user), snapshot.projects()]);
     return { cards: webCards(cards, v, projects), at: v.now };
   };
   const serverOf = (card: SessionCard) => card.tmuxServer ?? config.tmux.server;
@@ -184,8 +209,8 @@ export function createWebServer(o: WebServerOptions): WebServer {
   // The event stream: every client gets the cards at connect; while any is connected the snapshot is read every
   // pollMs and sent to all of them when the cards changed.
   const event = (body: CardsResponse) => `event: cards\ndata: ${JSON.stringify(body)}\n\n`;
-  const broadcast = (text: string) => {
-    for (const res of sse) res.write(text);
+  const broadcast = (text: string, user?: string) => {
+    for (const [res, u] of sse) if (user === undefined || u === user) res.write(text);
   };
   // One poll chain however clients come and go, even while a tick waits on tmux (pollLoop).
   const poll = pollLoop(async () => {
@@ -194,11 +219,13 @@ export function createWebServer(o: WebServerOptions): WebServer {
       const cards = await freshCards();
       noteTiming('poll cards', steps);
       if (!sse.size) return;
-      const body = await cardsResponse(cards);
-      const key = JSON.stringify(body.cards);
-      if (key !== lastSent) {
-        lastSent = key;
-        broadcast(event(body));
+      for (const user of new Set(sse.values())) {
+        const body = await cardsResponse(cards, user);
+        const key = JSON.stringify(body.cards);
+        if (key !== lastSent.get(user)) {
+          lastSent.set(user, key);
+          broadcast(event(body), user);
+        }
       }
     } catch (err) {
       log(`poll failed: ${(err as Error).message}`);
@@ -212,26 +239,27 @@ export function createWebServer(o: WebServerOptions): WebServer {
     poll.stop();
     clearInterval(ping);
     ping = undefined;
-    lastSent = undefined;
+    lastSent.clear();
   };
-  const openEvents = async (res: ServerResponse) => {
+  const openEvents = async (res: ServerResponse, user: string) => {
     res.writeHead(200, { ...SECURITY_HEADERS, ...SSE_HEADERS });
     res.flushHeaders();
-    sse.add(res);
+    sse.set(res, user);
     res.on('close', () => {
       sse.delete(res);
       if (!sse.size) stopLoop();
     });
     startLoop();
-    const body = await cardsResponse(await recentCards());
+    const body = await cardsResponse(await recentCards(), user);
     if (!sse.has(res)) return;
-    lastSent ??= JSON.stringify(body.cards);
+    if (!lastSent.has(user)) lastSent.set(user, JSON.stringify(body.cards));
     res.write(event(body));
   };
 
   /** The card `id` among the live cards in scope, else a 404 sent. */
   const cardFor = async (res: ServerResponse, id: string, cards: () => Promise<SessionCard[]> = freshCards) => {
-    const card = (await cards()).find((c) => c.id === id);
+    // A tmux:… id still names its session once its hooks gave it a session id (the detail then has the new id).
+    const card = cardById(await cards(), id);
     if (!card) sendError(res, 404, 'There is no such session.');
     return card;
   };
@@ -283,20 +311,18 @@ export function createWebServer(o: WebServerOptions): WebServer {
   };
 
   /**
-   * The experimental terminal's stream: `data` events (base64 bytes for xterm.js), then `hello` with the terminal's id
-   * once its first frame is out, and `end` with why it closed. Closing the stream closes the terminal.
+   * The live Screen tab's stream: `screen` events (ScreenFrame, the first one whole), and `end` (ScreenEnd) when it
+   * closes. Closing the stream closes its tmux client. Nothing is ever typed or sized through it.
    */
-  const openTerminal = async (req: IncomingMessage, res: ServerResponse, id: string, user: string | undefined): Promise<void> => {
+  const openScreen = async (res: ServerResponse, id: string, user: string | undefined): Promise<void> => {
     const card = await cardFor(res, id);
     if (!card) return;
     const pane = await paneOf(res, card);
     if (!pane) return;
-    const q = new URL(req.url ?? '/', 'http://x').searchParams;
-    const size = termSizeOf(q.get('cols'), q.get('rows')) ?? { cols: 80, rows: 24 };
     res.writeHead(200, { ...SECURITY_HEADERS, ...SSE_HEADERS });
     res.flushHeaders();
     let gone = false;
-    let termId: string | undefined;
+    let streamId: string | undefined;
     const ev = (name: string, data: string) => {
       if (!gone) res.write(`event: ${name}\ndata: ${data}\n\n`);
     };
@@ -304,10 +330,10 @@ export function createWebServer(o: WebServerOptions): WebServer {
       if (!gone) res.write(': ping\n\n');
     }, PING_MS);
     const sink = {
-      data: (b: Uint8Array) => ev('data', Buffer.from(b).toString('base64')),
-      end: (reason: string) => {
-        ev('end', JSON.stringify({ reason }));
-        log(`terminal ${termId ?? '-'} on ${pane} closed: ${reason}`);
+      frame: (f: ScreenFrame) => ev('screen', JSON.stringify(f)),
+      end: (e: ScreenEnd) => {
+        ev('end', JSON.stringify(e));
+        log(`screen ${streamId ?? '-'} on ${pane} closed: ${e.reason}`);
         clearInterval(keepAlive);
         gone = true;
         res.end();
@@ -316,18 +342,17 @@ export function createWebServer(o: WebServerOptions): WebServer {
     res.on('close', () => {
       gone = true;
       clearInterval(keepAlive);
-      if (termId) terminals.close(termId);
+      if (streamId) screens.close(streamId);
     });
     try {
-      const r = await terminals.open(serverOf(card), pane, size, sink);
-      if (r === 'busy') return sink.end('Too many terminals are open. Close one on another device and try again.');
-      termId = r;
-      log(`terminal ${r} on ${pane} opened at ${size.cols}x${size.rows}${user !== undefined ? ` user=${user}` : ''}`);
-      if (gone) terminals.close(r);
-      else ev('hello', JSON.stringify({ term: r }));
+      const r = await screens.open(serverOf(card), pane, sink);
+      if (r === 'busy') return sink.end({ code: 'busy', reason: 'Live view is busy (too many open), updating every few seconds.' });
+      streamId = r;
+      log(`screen ${r} on ${pane} opened${user !== undefined ? ` user=${user}` : ''}`);
+      if (gone) screens.close(r);
     } catch (err) {
       // open() already ended the stream through the sink.
-      log(`terminal on ${pane} failed: ${(err as Error).message}`);
+      log(`screen on ${pane} failed: ${(err as Error).message}`);
     }
   };
 
@@ -336,13 +361,11 @@ export function createWebServer(o: WebServerOptions): WebServer {
       case 'page':
         return send(res, 200, ASSET_TYPES[route.asset], page[route.asset]);
       case 'cards':
-        return sendJson(res, 200, await cardsResponse(await recentCards()));
+        return sendJson(res, 200, await cardsResponse(await recentCards(), user ?? ''));
       case 'events':
-        return openEvents(res);
-      case 'settings':
-        return sendJson(res, 200, { sessionView: config.sessionView } satisfies SettingsResponse);
-      case 'term':
-        return openTerminal(req, res, route.id, user);
+        return openEvents(res, user ?? '');
+      case 'screen':
+        return openScreen(res, route.id, user);
       case 'folders':
         return sendJson(res, 200, { folders: webFolders(await snapshot.projects()) } satisfies FoldersResponse);
       case 'projects':
@@ -358,16 +381,16 @@ export function createWebServer(o: WebServerOptions): WebServer {
         // A read the page repeats every 2 s: cards at most pollMs old, as the list's (an action's are fresh).
         const card = await cardFor(res, route.id, recentCards);
         mark?.('cards');
-        if (card) sendResult(res, await sessionDetail(card, { ...(await view(await recentCards())), server: serverOf(card) }, actions, mark));
+        if (card) sendResult(res, await sessionDetail(card, { ...(await view(await recentCards(), user ?? '')), server: serverOf(card) }, actions, mark));
         return;
       }
       default:
-        return mutate(req, res, route);
+        return mutate(req, res, route, user ?? '');
     }
   };
 
   /** A POST that passed the request checks: its body read (capped) and parsed, then the action. */
-  const mutate = async (req: IncomingMessage, res: ServerResponse, route: Route): Promise<void> => {
+  const mutate = async (req: IncomingMessage, res: ServerResponse, route: Route, user: string): Promise<void> => {
     let raw: unknown;
     try {
       raw = JSON.parse(await readBody(req));
@@ -384,7 +407,24 @@ export function createWebServer(o: WebServerOptions): WebServer {
       const body = parseKeyBody(raw);
       if ('status' in body) return sendError(res, body.status, body.error);
       const card = await cardFor(res, route.id);
-      if (card) sendResult(res, await pressKey(card, body.key, serverOf(card), actions));
+      if (card) sendResult(res, await pressKey(card, body.key, serverOf(card), actions, { tray: body.tray }));
+    } else if (route.kind === 'answer') {
+      const body = parseAnswerBody(raw);
+      if ('status' in body) return sendError(res, body.status, body.error);
+      const card = await cardFor(res, route.id);
+      if (card) sendResult(res, await answerSession(card, body, serverOf(card), actions));
+    } else if (route.kind === 'end') {
+      const card = await cardFor(res, route.id);
+      if (card) sendResult(res, await endSession(card, serverOf(card), actions));
+      cached = undefined;
+    } else if (route.kind === 'read') {
+      const body = parseReadBody(raw);
+      if ('status' in body) return sendError(res, body.status, body.error);
+      const card = await cardFor(res, route.id, recentCards);
+      if (!card) return;
+      // Only what the page showed: a session that changed since is news the user has not seen yet.
+      if (body.at === undefined || (card.updatedAt ?? 0) <= body.at) await reads.markRead(user, card);
+      sendJson(res, 200, { ok: true });
     } else if (route.kind === 'resume') {
       const card = await cardFor(res, route.id);
       if (card) sendResult(res, await resume(card));
@@ -395,24 +435,10 @@ export function createWebServer(o: WebServerOptions): WebServer {
       const [features, names] = await Promise.all([snapshot.features(), snapshot.sessionNames()]);
       const dir = featureOf(body.dir, features)?.dir;
       const models = webModels(config.claude, dir ? o.composer?.listing(dir) : undefined);
-      sendResult(res, await startSession(body, features, names, config, actions, models));
+      const r = await startSession(body, features, names, config, actions, models);
+      if (r.status === 201) launches.note(r.body.server, r.body.tmuxSession, body.prompt, Date.now());
+      sendResult(res, r);
       cached = undefined;
-    } else if (route.kind === 'term-input' || route.kind === 'term-resize') {
-      const body = route.kind === 'term-input' ? parseTermInputBody(raw) : parseTermResizeBody(raw);
-      if ('status' in body) return sendError(res, body.status, body.error);
-      const card = await cardFor(res, route.id);
-      if (!card) return;
-      const pane = await paneOf(res, card);
-      if (!pane) return;
-      const term = terminals.get(body.term, pane);
-      if (!term) return sendError(res, 410, 'This terminal is closed. Reconnect to go on.');
-      try {
-        if ('data' in body) await term.input(body.data);
-        else await term.resize(body);
-      } catch (err) {
-        return sendError(res, 502, `tmux failed: ${(err as Error).message}`);
-      }
-      sendJson(res, 200, { ok: true });
     }
   };
 
@@ -431,10 +457,10 @@ export function createWebServer(o: WebServerOptions): WebServer {
     if ('status' in route) {
       return route.status === 405 ? sendError(res, 405, 'Method not allowed.', { Allow: 'GET, POST' }) : sendError(res, 404, 'Not found.');
     }
-    if (route.kind === 'term' && crossSiteRequest(req.headers)) return sendError(res, 403, 'This request did not come from the DevDesk page.');
+    if ((route.kind === 'screen' || route.kind === 'events') && crossSiteRequest(req.headers, config.port, publicHost)) return sendError(res, 403, 'This request did not come from the DevDesk page.');
     if (!isMutating(route)) {
       // The streams stay open as long as the page does: not timed.
-      if (route.kind === 'events' || route.kind === 'term') return run(req, res, route, auth.user);
+      if (route.kind === 'events' || route.kind === 'screen') return run(req, res, route, auth.user);
       const steps = stepTimer();
       await run(req, res, route, auth.user, steps.mark);
       return noteTiming(`${method} ${route.kind}`, steps);
@@ -444,12 +470,10 @@ export function createWebServer(o: WebServerOptions): WebServer {
     if (!check.ok) {
       sendError(res, check.status, check.message);
     } else {
-      await run(req, res, route);
+      await run(req, res, route, auth.user);
     }
-    // One line per action: what, how it went and who; never the text typed. Terminal keystrokes are not logged one
-    // by one (the terminal's open and close are).
-    if (route.kind !== 'term-input') noteTiming(`${method} ${route.kind}`, steps);
-    if (route.kind === 'term-input' && res.statusCode === 200) return;
+    // One line per action: what, how it went and who; never the text typed.
+    noteTiming(`${method} ${route.kind}`, steps);
     const id = 'id' in route ? ` ${route.id}` : '';
     log(`${method} ${route.kind}${id} ${res.statusCode}${auth.user !== undefined ? ` user=${auth.user}` : ''}`);
   };
@@ -479,8 +503,8 @@ export function createWebServer(o: WebServerOptions): WebServer {
       new Promise((resolve) => {
         stopLoop();
         clearInterval(summaryTimer);
-        terminals.closeAll();
-        for (const res of sse) res.end();
+        screens.closeAll();
+        for (const res of sse.keys()) res.end();
         sse.clear();
         server.close(() => resolve());
         server.closeAllConnections();
@@ -488,8 +512,8 @@ export function createWebServer(o: WebServerOptions): WebServer {
     get clients() {
       return sse.size;
     },
-    get terminals() {
-      return terminals.size;
+    get screens() {
+      return screens.size;
     },
   };
 }

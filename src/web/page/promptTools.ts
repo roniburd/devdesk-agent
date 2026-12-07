@@ -1,7 +1,7 @@
 // The prompt box's tools: the `/` menu under the text and the mode, model and effort pills, as the Claude Board's box
 // has them; a running session's reply box has the `/` menu only. What the menu lists and what a pick does come from
 // core/web/promptBox.ts; this file is only the DOM.
-import type { CommandRow } from '../../core/commandMenu';
+import { type CommandRow, needsArgument } from '../../core/commandMenu';
 import { DEFAULT_CHOICE } from '../../core/composer';
 import { type BoxChoice, slashMenu } from '../../core/web/promptBox';
 import type { ComposerResponse, WebModel } from '../../core/web/types';
@@ -9,6 +9,12 @@ import { h } from './dom';
 
 /** The browser remembers the pills here, so the next visit starts with them (when still offered). */
 const KEPT_KEY = 'devdesk.web.choice';
+/** The models this browser picked lately, newest first: the model pill lists them under its default. */
+const RECENT_KEY = 'devdesk.web.recentModels';
+const RECENT_MAX = 3;
+
+/** `haiku` -> `Haiku`, for a model the pill names. */
+const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 const BADGE_TEXT: Record<string, string> = { board: 'box', session: 'running session', terminal: 'opens panel', unavailable: 'not here' };
 
@@ -32,7 +38,10 @@ export interface PromptTools {
 }
 
 export interface PromptToolsOptions {
-  /** Submits a command picked from the menu that runs at once (`/clear`, `/help`, a blocked one, which only says why). */
+  /**
+   * Submits the box: Enter on the menu's highlighted row when the box already holds exactly that command (`/clear`
+   * typed out). A tap on a row, or Enter on one not yet typed out, only fills the box; nothing runs before Send.
+   */
   run(): void;
   changed(): void;
   /** The menu's rows for the text before the caret (default: the new-session box's, `slashMenu`). */
@@ -43,6 +52,8 @@ export interface PromptToolsOptions {
   id?: string;
   /** The menu opened (it was closed): the page asks for the commands again, so a plugin installed since is offered. */
   opened?(): void;
+  /** A command picked that needs an argument (its hint is `<…>`): the box is filled, and this can say what it takes. */
+  needs?(row: CommandRow): void;
 }
 
 /** `prompt`'s tools. */
@@ -110,14 +121,36 @@ export function promptTools(prompt: HTMLTextAreaElement, o: PromptToolsOptions):
     (select.previousElementSibling as HTMLElement).textContent = select.selectedOptions[0]?.textContent ?? '';
   }
 
+  /** The model pill: its default first (named: `Model: Haiku (default)`), then the models picked lately, then the rest. */
+  function fillModels(models: readonly WebModel[], defaultModel: string | undefined): void {
+    const option = (m: WebModel) =>
+      h('option', {
+        text: m.value === DEFAULT_CHOICE ? (defaultModel ? `Model: ${capital(defaultModel)} (default)` : 'Model: default') : `Model: ${capital(m.label)}`,
+        attrs: { value: m.value, ...(m.description ? { title: m.description } : {}) },
+      });
+    const recent = readRecent().filter((v) => v !== DEFAULT_CHOICE && models.some((m) => m.value === v));
+    const rest = models.filter((m) => m.value !== DEFAULT_CHOICE && !recent.includes(m.value));
+    const first = models.filter((m) => m.value === DEFAULT_CHOICE);
+    model.select.replaceChildren(
+      ...first.map(option),
+      ...(recent.length ? [h('optgroup', { attrs: { label: 'Recent' } }, ...recent.map((v) => option(models.find((m) => m.value === v)!)))] : []),
+      ...(rest.length ? [h('optgroup', { attrs: { label: recent.length ? 'Other models' : 'Models' } }, ...rest.map(option))] : []),
+    );
+    model.select.value = choice.model;
+    model.shown.textContent = model.select.selectedOptions[0]?.textContent ?? '';
+  }
+
   function render(): void {
     if (!info || !pills) return;
-    // A pill says what it is only on Claude's default ("Model"); a choice speaks for itself.
+    // A pill says what it is only on Claude's default ("Mode"); a choice speaks for itself.
     fill(mode.select, info.modes.map((m) => ({ value: m.name, label: m.name === DEFAULT_CHOICE ? 'Mode' : m.name, title: m.description })), choice.mode);
     const models = info.models.some((m) => m.value === choice.model) ? info.models : [...info.models, { value: choice.model, label: choice.model, description: '', efforts: [] }];
-    fill(model.select, models.map((m) => ({ value: m.value, label: m.value === DEFAULT_CHOICE ? 'Model' : m.label, title: m.description })), choice.model);
+    // What Default means: the model and effort the mode's arguments start Claude with, when they name one.
+    const modeRow = info.modes.find((m) => m.name === choice.mode);
+    fillModels(models, modeRow?.model);
     const efforts = modelRow()?.efforts ?? [];
-    fill(effort.select, [DEFAULT_CHOICE, ...efforts].map((e) => ({ value: e, label: e === DEFAULT_CHOICE ? 'Effort' : `Effort ${e}` })), choice.effort);
+    const defaultEffort = modeRow?.effort ? `Effort: ${modeRow.effort} (default)` : 'Effort: default';
+    fill(effort.select, [DEFAULT_CHOICE, ...efforts].map((e) => ({ value: e, label: e === DEFAULT_CHOICE ? defaultEffort : `Effort: ${e}` })), choice.effort);
     effort.wrap.hidden = efforts.length === 0;
     mode.wrap.hidden = info.modes.length < 2;
     mode.wrap.classList.toggle('changed', choice.mode !== info.defaultMode);
@@ -135,6 +168,7 @@ export function promptTools(prompt: HTMLTextAreaElement, o: PromptToolsOptions):
   }
 
   function set(change: Partial<BoxChoice>): void {
+    if (change.model && change.model !== DEFAULT_CHOICE) keepRecent(change.model);
     Object.assign(choice, change);
     fit();
     render();
@@ -185,17 +219,24 @@ export function promptTools(prompt: HTMLTextAreaElement, o: PromptToolsOptions):
     menu.children[active]?.scrollIntoView({ block: 'nearest' });
   }
 
+  /** Fills the box with row `i`'s command: with a space after it when it takes more (an argument, a skill's text). */
   function pick(i: number): void {
     const r = rows[i];
     if (!r) return;
     const at = prompt.selectionStart ?? prompt.value.length;
-    prompt.setRangeText(r.insert, start, at, 'end');
+    prompt.setRangeText(r.run && !r.hint ? r.insert.trimEnd() : r.insert, start, at, 'end');
     close();
     prompt.focus();
     o.changed();
-    // A command that needs nothing more and does not start a session runs at once (as on the board).
-    if (r.run && r.category !== 'D' && start === 0) o.run();
-    else update();
+    update();
+    if (needsArgument(r.hint)) o.needs?.(r);
+  }
+
+  /** Whether the box holds exactly row `i`'s command and nothing else: Enter then submits it. */
+  function typedOut(i: number): boolean {
+    const r = rows[i];
+    // One that needs an argument is never sent bare: Enter fills it, with a space for the argument.
+    return !!r && start === 0 && prompt.value.trim() === r.insert.trim() && !needsArgument(r.hint);
   }
 
   function move(by: number): void {
@@ -211,7 +252,10 @@ export function promptTools(prompt: HTMLTextAreaElement, o: PromptToolsOptions):
   function key(e: KeyboardEvent): boolean {
     if (!open || e.isComposing) return false;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') move(e.key === 'ArrowDown' ? 1 : -1);
-    else if ((e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.shiftKey) || e.key === 'Tab') pick(active);
+    else if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.shiftKey && typedOut(active)) {
+      close();
+      o.run();
+    } else if ((e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.shiftKey) || e.key === 'Tab') pick(active);
     else if (e.key === 'Escape') close();
     else return false;
     e.preventDefault();
@@ -252,5 +296,22 @@ function keep(choice: BoxChoice): void {
     localStorage.setItem(KEPT_KEY, JSON.stringify(choice));
   } catch {
     // Private mode or storage off: the pills reset next visit.
+  }
+}
+
+function readRecent(): string[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]') as unknown;
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.length < 200).slice(0, RECENT_MAX) : [];
+  } catch {
+    return [];
+  }
+}
+
+function keepRecent(model: string): void {
+  try {
+    localStorage.setItem(RECENT_KEY, JSON.stringify([model, ...readRecent().filter((m) => m !== model)].slice(0, RECENT_MAX)));
+  } catch {
+    // Private mode or storage off: no recent models.
   }
 }

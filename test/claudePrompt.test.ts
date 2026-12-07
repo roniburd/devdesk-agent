@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { claudeIsWorking, claudePromptIsEmpty, claudeSpinner, claudePromptShown, type PaneFlags, paneScreenArgs, parsePaneFlags, parsePaneScreen } from '../src/core/claudePrompt';
 
@@ -210,6 +211,12 @@ describe('paneScreenArgs and parsePaneScreen', () => {
 });
 
 describe('claudePromptShown', () => {
+  it("is false for AskUserQuestion with the cursor on 'Chat about this', which sits right below a rule (a capture)", () => {
+    const capture = readFileSync(join(__dirname, 'web', 'fixtures', 'screens', 'ask-cursor-chat.ansi'), 'utf8');
+    expect(capture.replace(/\x1b\[[0-9;]*m/g, "")).toMatch(/❯ 5\. Chat about this/);
+    expect(claudePromptShown(capture)).toBe(false);
+  });
+
   it('is true with the prompt box on screen, empty or with text typed', () => {
     expect(claudePromptShown(screen(`${E}[39m❯ ${E}[7m ${E}[0m`))).toBe(true);
     expect(claudePromptShown(screen(`${E}[39m❯ ytou 1${E}[7m ${E}[0m`))).toBe(true);

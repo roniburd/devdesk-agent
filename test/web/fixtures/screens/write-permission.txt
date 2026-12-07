@@ -1,0 +1,40 @@
+  ⎿  · Which language should I greet you in? → Klingon,please
+     · Which toppings do you like? → Olives, Mushrooms, pepperoni
+
+⏺ Skill(hello)
+  ⎿  Loaded skill
+
+⏺ nuqneH
+
+  You picked Klingon, and you like olives, mushrooms, and pepperoni. Pepperoni wasn't one of the
+  listed options, so I took it from your free-text answer.
+
+✻ Brewed for 9s · done 3:23 PM
+
+❯ Run this exact Bash command: date > when.txt
+
+⏺ Bash(date > when.txt)
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Use the Write tool to create inc3.txt containing two lines: hello and world. Then use the Edit
+  tool to change world to there.
+
+⏺ Write(inc3.txt)
+
+⏺ Update(inc3.txt)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Create file
+ inc3.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1 hello
+  2 world
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to create inc3.txt?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this
+      session (shift+tab)
+   3. No
+
+ Esc to cancel · Tab to amend
+

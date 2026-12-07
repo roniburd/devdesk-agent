@@ -18,9 +18,11 @@ import {
 } from './core/sessionsView';
 import { cardServer, claudeTerminalOfTab, claudeTerminalSession } from './claudeSessions';
 import { sessionsReadAfterMs, sessionsStateDir, sessionsTmuxServer } from './config';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile, stat } from 'node:fs/promises';
+import { unwatchFile, watchFile } from 'node:fs';
 import { writeFileAtomic } from './core/atomicWrite';
 import { webDir, webSeenJson, webSeenPath } from './core/web/webState';
+import { ReadMarksFile, readOnPage, webReadPath } from './core/web/webRead';
 import { log } from './log';
 import type { SessionsModel } from './sessionsModel';
 import { hostKey, MementoEntries } from './state/mementoState';
@@ -32,6 +34,9 @@ import { adoptForeign, FOREIGN_MARK, ownMarks, tagMark } from './core/readMarks'
  * written: windows still running those versions use it) on a host's first load.
  */
 export const SEEN_KEY = 'devdesk.sessions.seen';
+
+/** How often read.json (the web access page's read marks) is checked for changes. */
+const PAGE_MARKS_POLL_MS = 2_000;
 
 /** How often a mark by hand is checked against what is saved while it stands (`withHandMarks`). */
 const HAND_MARK_RECHECK_MS = 5_000;
@@ -82,6 +87,12 @@ export class SessionsReadState implements vscode.Disposable {
   private readonly subscriptions: vscode.Disposable[];
   /** What this extension saved in its own Memento before the shared file: its untagged marks (`ownMarks`). */
   private readonly ownLegacy: ReadonlyMap<string, string>;
+  /** What the user opened on the web access page (`web-v2/read.json`, the daemon's), read again when it changes. */
+  private readonly pageMarks = new ReadMarksFile(() => webReadPath(webDir(sessionsStateDir())), { stat, read: (p) => readFile(p, 'utf8') });
+  /** Page marks already taken in (`<id>\n<signature>`): each counts once, so marking a session unread here sticks. */
+  private readonly pageTaken = new Set<string>();
+  /** The sessions the last refresh took in as read on the page, for the read-state log. */
+  private pageRead = new Set<string>();
   /** The saved marks last read, in this version's terms. */
   private ownSeen: { from: ReadonlyMap<string, string>; seen: ReadonlyMap<string, string> } | undefined;
 
@@ -100,7 +111,27 @@ export class SessionsReadState implements vscode.Disposable {
       vscode.window.tabGroups.onDidChangeTabGroups(() => recheck()),
       vscode.window.onDidChangeWindowState(() => recheck()),
       { dispose: () => clearTimeout(this.lookTimer) },
+      this.watchPageMarks(),
     ];
+  }
+
+  /**
+   * Watches read.json (it may not exist yet; `watchFile` polls its stat every PAGE_MARKS_POLL_MS), so a session read on
+   * the phone is read here without waiting for the next refresh. The state directory is read again when it changes.
+   */
+  private watchPageMarks(): vscode.Disposable {
+    let watched = '';
+    const onChange = () => void this.pageMarks.reload().then((changed) => changed && this.recheck(), () => undefined);
+    const watch = () => {
+      const path = webReadPath(webDir(sessionsStateDir()));
+      if (path === watched) return;
+      if (watched) unwatchFile(watched, onChange);
+      watched = path;
+      watchFile(path, { interval: PAGE_MARKS_POLL_MS, persistent: false }, onChange);
+    };
+    watch();
+    const settings = vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('devdesk.sessions.stateDir') && watch());
+    return { dispose: () => (settings.dispose(), watched && unwatchFile(watched, onChange)) };
   }
 
   /** What the user has seen of each session, as saved now (by this window or another). */
@@ -125,6 +156,11 @@ export class SessionsReadState implements vscode.Disposable {
    * recomputes the unread sessions; true when they changed.
    */
   sync(): boolean {
+    // The page's marks change in another process: read them again when the file did, then recheck.
+    void this.pageMarks.reload().then(
+      (changed) => changed && this.recheck(),
+      () => undefined,
+    );
     const now = Date.now();
     const visible = this.visibleCards();
     const visibleKey = `${vscode.window.state.focused ? 'focused' : 'unfocused'}:${visible.join(',')}`;
@@ -217,6 +253,17 @@ export class SessionsReadState implements vscode.Disposable {
     // Before the first listing there are no cards, which would forget every saved session.
     if (!this.model.isLoaded) return false;
     const cards = this.model.current;
+    // Opened on the web access page as it shows now: read here too, once per thing it showed.
+    this.pageRead = new Set(
+      [...readOnPage(this.pageMarks.marks, cards)].filter((id) => {
+        const key = `${id}\n${cardSignature(cards.find((c) => c.id === id)!)}`;
+        if (this.pageTaken.has(key)) return false;
+        this.pageTaken.add(key);
+        return true;
+      }),
+    );
+    if (this.pageTaken.size > 4 * SEEN_LIMIT) this.pageTaken.clear();
+    for (const id of this.pageRead) looked.add(id);
     const saved = this.seen;
     // A host's first load: what the shared key saved for the listed sessions, the others read.
     const first = this.seeded ? undefined : { shared: this.shared.get() };
@@ -291,7 +338,9 @@ export class SessionsReadState implements vscode.Disposable {
         else why = known ? 'listed again, changed since it was last read' : 'new session';
       }
       else if (!wasUnread && isUnread) why = change ? `changed: ${change}` : 'signature differs from the saved one';
-      else if (wasUnread && !isUnread) why = looked.has(c.id) ? `terminal was in front ${Math.round(sessionsReadAfterMs() / 1000)}s` : 'back to what was read';
+      else if (wasUnread && !isUnread) {
+        why = this.pageRead.has(c.id) ? 'opened on the web access page' : looked.has(c.id) ? `terminal was in front ${Math.round(sessionsReadAfterMs() / 1000)}s` : 'back to what was read';
+      }
       else if (isUnread && change) log.debug(`read state: ${this.describe(c.id)} still unread, changed: ${change}`);
       else if (!isUnread && change) log.debug(`read state: ${this.describe(c.id)} changed while in front: ${change}`);
       if (why) {

@@ -31,6 +31,11 @@ const NOW = 10_000_000;
 const card = (over: Partial<SessionCard>): SessionCard => ({ id: 's1', state: 'working', detail: 'Running Bash', attached: false, ...over });
 
 describe('cardTitles', () => {
+  it("titles a pasted prompt by what was pasted, without Claude Code's pasted_content tags", () => {
+    const pasted = card({ prompt: '\n\n<pasted_content id="e511">\nBuild the app.\nMake it fast.\n</pasted_content>' });
+    expect(cardTitles(pasted).title).toBe('Build the app. Make it fast.');
+  });
+
   it('puts a name the user gave over Haiku title, Claude name and prompt, as the view and the board both show it', () => {
     const named = card({ name: 'Mine', nameByUser: true, insightTitle: 'Haiku', insightObjective: 'Goal', prompt: 'do it' });
     expect(cardTitles(named, 'objective')).toEqual({ name: 'Mine', title: 'Mine', latest: 'Mine' });
@@ -41,6 +46,24 @@ describe('cardTitles', () => {
     expect(cardTitles(card({ name: 'Claude name', prompt: 'do it' }))).toEqual({ name: 'Claude name', title: 'Claude name', latest: 'Claude name' });
     expect(cardTitles(card({ prompt: 'x'.repeat(200) })).latest).toBe(truncate('x'.repeat(200), 120));
     expect(cardTitles(card({ cwd: '/w/pkg' }))).toEqual({ name: '', title: 'Claude in pkg', latest: 'Claude in pkg' });
+  });
+});
+
+describe('cardTitles without a name', () => {
+  it("is the conversation's first prompt, which stays as the prompts go on; the board's latest title is the latest prompt", () => {
+    const greet = card({ firstPrompt: '/greet Ana', prompt: '/greet Bob' });
+    expect(cardTitles(greet)).toEqual({ name: '', title: '/greet Ana', latest: '/greet Bob' });
+    // Claude Code's own title (it changes it as the conversation goes) does not replace the first prompt once shown.
+    expect(cardTitles(card({ name: 'Claude name', firstPrompt: '/greet Ana', prompt: '/greet Bob' })).title).toBe('/greet Ana');
+    expect(cardTitles(card({ name: 'Claude name', prompt: '/greet Bob' })).title).toBe('Claude name');
+    // A /rename and DevDesk's title do.
+    expect(cardTitles(card({ name: 'Mine', nameByUser: true, firstPrompt: '/greet Ana' })).title).toBe('Mine');
+    expect(cardTitles(card({ name: 'Claude name', insightTitle: 'Greeting test', firstPrompt: '/greet Ana' })).title).toBe('Greeting test');
+    // The view shows the latest prompt under the title when it is another one.
+    expect(cardView(greet, NOW).title).toBe('/greet Ana');
+    expect(cardView(greet, NOW).prompt).toBe('/greet Bob');
+    expect(cardView(card({ firstPrompt: 'go', prompt: 'go' }), NOW).prompt).toBe('');
+    expect(cardTitles(card({ prompt: 'only one' })).title).toBe('only one');
   });
 });
 

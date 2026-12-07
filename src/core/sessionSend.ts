@@ -120,3 +120,18 @@ export function sendBlocker(card: SessionCard, command: string, screen: PromptSc
 
 /** True when the command needs an argument (its catalog hint is `<…>`, as `/btw <question>`) and none was typed. */
 export const missingArgument = (argumentHint: string | undefined, arg: string) => needsArgument(argumentHint) && !arg.trim();
+
+/**
+ * Why a reply from web access cannot be typed into the session now, or undefined when it can. A `/command` follows
+ * `sendBlocker` (refused while Claude works, unless `WHILE_WORKING`). Plain text may go while Claude works: Claude Code
+ * queues a message typed during a turn and takes it in when it can, as when you type in its terminal. It still needs
+ * an empty prompt and the pane out of copy mode. The Claude Board keeps `sendBlocker` for everything.
+ */
+export function replyBlocker(card: SessionCard, text: string, screen: PromptScreen): string | undefined {
+  const command = /^\/([^\s/]+)/.exec(text.trimStart())?.[1];
+  if (command) return sendBlocker(card, command.toLowerCase(), screen, `/${command}`);
+  return sendBlocker({ ...card, state: card.state === 'working' ? 'idle' : card.state }, '', { ...screen, working: false }, 'your reply');
+}
+
+/** Whether Claude is in a turn, by its hooks (state `working`) or its screen (for sessions without hooks). */
+export const claudeWorking = (card: SessionCard, screen: PromptScreen) => card.state === 'working' || screen.working;

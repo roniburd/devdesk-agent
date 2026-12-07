@@ -59,15 +59,20 @@ export interface TypeOptions {
   settleMs: number;
   /** Text that is not a `/command` keeps its line breaks (a bracketed paste of several lines is one prompt). */
   multiline?: boolean;
+  /**
+   * Asked right before Enter: false keeps the Enter back (the text stays typed, unsent), as when a dialog opened while
+   * the paste settled, which would take the Enter as its answer.
+   */
+  beforeSubmit?: () => Promise<boolean>;
 }
 
 /**
  * Enters `text` (as one command line: `commandLine`) at Claude's prompt in pane `target`: the `/name ` before an
  * argument typed, the rest as one bracketed paste through a tmux paste buffer of its own (`commandParts`), then Enter
  * once Claude has taken it in (`o.settleMs`, and more for a long paste). With `o.multiline`, text that is not a
- * `/command` keeps its line breaks (only a `/command` must be one line).
+ * `/command` keeps its line breaks (only a `/command` must be one line). False when `o.beforeSubmit` kept the Enter back.
  */
-export async function typeIntoPane(tmux: TmuxRunner, target: string, text: string, o: TypeOptions): Promise<void> {
+export async function typeIntoPane(tmux: TmuxRunner, target: string, text: string, o: TypeOptions): Promise<boolean> {
   const keepLines = o.multiline && !text.trimStart().startsWith('/');
   const { lead, rest } = keepLines ? { lead: '', rest: pastedText(text).replace(/\\$/, '\\ ') } : commandParts(commandLine(text));
   // A file only this user reads, gone once loaded: tmux reads it, as an argument this long would be too long for it.
@@ -87,5 +92,7 @@ export async function typeIntoPane(tmux: TmuxRunner, target: string, text: strin
     await rm(dir, { recursive: true, force: true });
   }
   await new Promise((r) => setTimeout(r, pasteSubmitDelayMs(o.settleMs, Buffer.byteLength(rest))));
+  if (o.beforeSubmit && !(await o.beforeSubmit())) return false;
   await tmux(submit);
+  return true;
 }

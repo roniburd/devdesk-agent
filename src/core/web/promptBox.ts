@@ -1,6 +1,6 @@
 import { BUILTINS, classifySubmission, savedLaunchSettingNotice, spelledText, type Submission, typedCommand } from '../builtins';
-import { commandRow, type CommandRow, menuCommands, slashTrigger, UNSTACKABLE } from '../commandMenu';
-import { filterCommands } from '../commandFilter';
+import { commandRow, type CommandRow, menuCommands, needsArgument, slashTrigger, UNSTACKABLE } from '../commandMenu';
+import { filterCommands, ownFirst } from '../commandFilter';
 import { DEFAULT_CHOICE, EFFORT_LEVELS, findModel, isClaudeAlias, modelsStartingWith } from '../composer';
 import type { SlashCommand } from '../slashCommands';
 import type { WebCommand, WebModel } from './types';
@@ -14,12 +14,15 @@ const NOT_OFFERED = new Set(['resume', 'add-dir']);
 /** What the menu offers: what starts a session or sets the pills, not what needs a running session (C) or is blocked (E). */
 const startsHere = (c: SlashCommand) => c.category !== 'C' && c.category !== 'E' && !(c.origin === 'built-in' && NOT_OFFERED.has(c.name));
 
-/** The `/` menu rows for the text before the caret, with where the `/word` starts; undefined when no menu opens there. */
+/**
+ * The `/` menu rows for the text before the caret, with where the `/word` starts; undefined when no menu opens there.
+ * The project's own commands and skills come first, then the user's, plugins' and the built-ins (`ownFirst`).
+ */
 export function slashMenu(before: string, commands: readonly WebCommand[], limit = 50): { start: number; rows: CommandRow[] } | undefined {
   const at = slashTrigger(before, UNSTACKABLE);
   if (!at) return undefined;
   const offered = menuCommands(commands as readonly SlashCommand[], at.stacked).filter(startsHere);
-  return { start: at.start, rows: filterCommands(offered, at.query, limit).map(commandRow) };
+  return { start: at.start, rows: filterCommands(offered, at.query, limit, ownFirst).map(commandRow) };
 }
 
 /** The pills' choices when Start is pressed. */
@@ -39,7 +42,13 @@ export type BoxAction =
   /** The text stays; the box says `text`. `confirm`: pressing Start again with the same text starts on it anyway. */
   | { kind: 'notice'; text: string; confirm?: boolean };
 
-const webReason = (reason: string | undefined) => (reason ?? 'Web Access does not run this command.').replace(/\bthe board\b/g, 'Web Access');
+/** What Web Access says of a blocked command where the board's reason does not fit the page. */
+const WEB_REASONS: Readonly<Record<string, string>> = {
+  exit: "End a session with End session: the … button in its header, or a long press on its card in the list.",
+};
+
+const webReason = (reason: string | undefined, command?: string) =>
+  (command && WEB_REASONS[command]) || (reason ?? 'Web Access does not run this command.').replace(/\bthe board\b/g, 'Web Access');
 
 /** The help `/help` shows. */
 export const BOX_HELP =
@@ -66,7 +75,7 @@ export function boxAction(text: string, o: { commands: readonly WebCommand[]; mo
     case 'C':
       return { kind: 'notice', text: `${typedCommand(sub)} works in a running session: open it and type it in its reply box.` };
     case 'E':
-      return { kind: 'notice', text: `${typedCommand(sub)} does not run from Web Access. ${webReason(sub.builtin?.reason)}` };
+      return { kind: 'notice', text: `${typedCommand(sub)} does not run from Web Access. ${webReason(sub.builtin?.reason, sub.command)}` };
     case 'unknown':
       if (o.confirmed) return { kind: 'start', prompt: text.trim() };
       return {
@@ -139,17 +148,19 @@ const runsInSession = (c: SlashCommand) => c.category !== 'E' && c.category !== 
 /**
  * The `/` menu rows for a running session's reply box, for the text before the caret: what Claude runs in a session
  * (C, D, skills and prompts, and `/model`, `/effort`, `/clear`), not what is blocked (E) or only the board does. Its rows
- * have no category or badge (all of them go to the session), and a command that needs no argument runs when picked.
+ * have no category or badge (all of them go to the session), the project's own first (`ownFirst`). Only a `/` at the
+ * start of the box opens it. A pick only fills the box (promptTools.ts): nothing runs before Send.
  */
 export function replyMenu(before: string, commands: readonly WebCommand[], limit = 50): { start: number; rows: CommandRow[] } | undefined {
   const at = slashTrigger(before, UNSTACKABLE);
-  if (!at) return undefined;
+  // A reply is one command or plain text: only a `/` that starts the box opens the menu; one later on is just text.
+  if (!at || at.start !== 0) return undefined;
   const offered = menuCommands(commands as readonly SlashCommand[], at.stacked)
     .filter(runsInSession)
     .map((c) => (c.category === 'A' ? { ...c, category: 'C' as const, description: IN_SESSION[c.name] } : c));
   return {
     start: at.start,
-    rows: filterCommands(offered, at.query, limit).map((m) => {
+    rows: filterCommands(offered, at.query, limit, ownFirst).map((m) => {
       const { category: _category, badge: _badge, ...row } = commandRow(m);
       return row;
     }),
@@ -159,9 +170,12 @@ export function replyMenu(before: string, commands: readonly WebCommand[], limit
 /** What Send does with a running session's reply: type it in (a command spelled as Claude knows it), or say why not. */
 export type ReplyAction = { kind: 'send'; text: string } | { kind: 'notice'; text: string };
 
-/** A blocked (E) command says why and is not sent; anything else goes to the session as typed, which runs it there. */
+/** A blocked (E) command, or one missing the argument it needs, says why and is not sent; anything else goes to the session as typed, which runs it there. */
 export function replyAction(text: string, commands: readonly WebCommand[]): ReplyAction {
   const sub = classifySubmission(text, BUILTINS, commands);
-  if (sub.kind === 'E') return { kind: 'notice', text: `${typedCommand(sub)} does not run from Web Access. ${webReason(sub.builtin?.reason)}` };
+  if (sub.kind === 'E') return { kind: 'notice', text: `${typedCommand(sub)} does not run from Web Access. ${webReason(sub.builtin?.reason, sub.command)}` };
+  // A command that needs an argument (`/greet <name>`) is not sent without one: Claude would run it bare.
+  const hint = sub.command && sub.kind !== 'text' && sub.kind !== 'unknown' ? (commands.find((c) => c.name === sub.command)?.argumentHint ?? sub.builtin?.argumentHint) : undefined;
+  if (needsArgument(hint) && !sub.arg.trim()) return { kind: 'notice', text: `${typedCommand(sub)} takes ${hint}: type it after the command, then Send.` };
   return { kind: 'send', text: spelledText(text, sub) };
 }

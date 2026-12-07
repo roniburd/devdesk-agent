@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isMutating, MAX_BODY_BYTES, MAX_TEXT_BYTES, parseKeyBody, parseNewSessionBody, parseRoute, parseSendBody } from '../../src/core/web/routes';
+import { isMutating, MAX_BODY_BYTES, MAX_TEXT_BYTES, parseAnswerBody, parseKeyBody, parseNewSessionBody, parseReadBody, parseRoute, parseSendBody } from '../../src/core/web/routes';
 
 describe('parseRoute', () => {
   it.each([
@@ -15,7 +15,10 @@ describe('parseRoute', () => {
     ['GET', '/api/sessions/abc-123', { kind: 'detail', id: 'abc-123' }],
     ['POST', '/api/sessions/abc-123/send', { kind: 'send', id: 'abc-123' }],
     ['POST', '/api/sessions/abc-123/key', { kind: 'key', id: 'abc-123' }],
+    ['POST', '/api/sessions/abc-123/answer', { kind: 'answer', id: 'abc-123' }],
     ['POST', '/api/sessions/abc-123/resume', { kind: 'resume', id: 'abc-123' }],
+    ['POST', '/api/sessions/abc-123/end', { kind: 'end', id: 'abc-123' }],
+    ['POST', '/api/sessions/abc-123/read', { kind: 'read', id: 'abc-123' }],
   ])('%s %s', (method, path, route) => {
     expect(parseRoute(method, path)).toEqual(route);
   });
@@ -70,6 +73,7 @@ describe('parseRoute', () => {
     expect(isMutating({ kind: 'send', id: 'a' })).toBe(true);
     expect(isMutating({ kind: 'resume', id: 'a' })).toBe(true);
     expect(isMutating({ kind: 'key', id: 'a' })).toBe(true);
+    expect(isMutating({ kind: 'answer', id: 'a' })).toBe(true);
     expect(isMutating({ kind: 'start' })).toBe(true);
     expect(isMutating({ kind: 'cards' })).toBe(false);
     expect(isMutating({ kind: 'detail', id: 'a' })).toBe(false);
@@ -100,12 +104,53 @@ describe('parseSendBody', () => {
   });
 });
 
+describe('parseAnswerBody', () => {
+  it('takes a question answer, a chat, a plan choice and a dialog choice', () => {
+    expect(parseAnswerBody({ kind: 'question', tool: 'toolu_1', sheet: 'q:1', answers: [{ choices: [1, 1] }, { choices: [], text: 'own' }, { choices: [0], text: '  ' }] })).toEqual({
+      kind: 'question',
+      tool: 'toolu_1',
+      answers: [{ choices: [1] }, { choices: [], text: 'own' }, { choices: [0] }],
+      sheet: 'q:1',
+    });
+    expect(parseAnswerBody({ kind: 'chat', tool: 'toolu_1', sheet: 'q:1' })).toEqual({ kind: 'chat', tool: 'toolu_1', sheet: 'q:1' });
+    expect(parseAnswerBody({ kind: 'plan', tool: 'toolu_2', choice: 2, label: 'Tell Claude what to change', text: 'shorter', sheet: 'p:2' })).toEqual({
+      kind: 'plan',
+      tool: 'toolu_2',
+      choice: 2,
+      label: 'Tell Claude what to change',
+      text: 'shorter',
+      sheet: 'p:2',
+    });
+    expect(parseAnswerBody({ kind: 'dialog', choice: 0, label: 'Yes', extra: 1, sheet: 'd:1' })).toEqual({ kind: 'dialog', choice: 0, label: 'Yes', sheet: 'd:1' });
+    // Without the sheet it answers: refused.
+    expect(parseAnswerBody({ kind: 'dialog', choice: 0, label: 'Yes' })).toMatchObject({ status: 400 });
+  });
+
+  it.each([
+    [{ kind: 'keys', keys: ['1'] }],
+    [{ kind: 'question', tool: 'x y', answers: [{ choices: [0] }] }],
+    [{ kind: 'question', tool: 't', answers: [] }],
+    [{ kind: 'question', tool: 't', answers: [{ choices: [-1] }] }],
+    [{ kind: 'question', tool: 't', answers: [{ choices: ['1'] }] }],
+    [{ kind: 'dialog', choice: 1.5, label: 'Yes' }],
+    [{ kind: 'dialog', choice: 0, label: '' }],
+    [{ kind: 'plan', choice: 0, label: 'Yes' }],
+    [null],
+  ])('400 for %j', (raw) => {
+    expect(parseAnswerBody(raw)).toMatchObject({ status: 400 });
+  });
+
+  it('413 for own text over the limit', () => {
+    expect(parseAnswerBody({ kind: 'question', tool: 't', sheet: 'q', answers: [{ choices: [], text: 'x'.repeat(MAX_TEXT_BYTES + 1) }] })).toMatchObject({ status: 413 });
+  });
+});
+
 describe('parseKeyBody', () => {
-  it.each(['1', '9', 'Enter', 'Escape', 'Up', 'Down'])('accepts %s', (key) => {
+  it.each(['1', '9', 'Enter', 'Escape', 'Up', 'Down', 'Tab', 'BTab', 'C-c'])('accepts %s', (key) => {
     expect(parseKeyBody({ key })).toEqual({ key });
   });
 
-  it.each([[{ key: 'C-c' }], [{ key: 'Enter;kill-server' }], [{ key: 'enter' }], [{ key: '0' }], [{ key: '10' }], [{ key: 1 }], [{}], [null], ['Enter']])(
+  it.each([[{ key: 'C-z' }], [{ key: 'Enter;kill-server' }], [{ key: 'enter' }], [{ key: '0' }], [{ key: '10' }], [{ key: 1 }], [{}], [null], ['Enter']])(
     '400 for %j',
     (raw) => {
       expect(parseKeyBody(raw)).toMatchObject({ status: 400 });
@@ -132,5 +177,21 @@ describe('parseNewSessionBody', () => {
 
   it('413 for a long prompt', () => {
     expect(parseNewSessionBody({ dir: '/w', prompt: 'a'.repeat(MAX_TEXT_BYTES + 1) })).toMatchObject({ status: 413 });
+  });
+});
+
+describe('end and read', () => {
+  it('are POSTs that change something (the Origin and Content-Type checks apply)', () => {
+    expect(parseRoute('GET', '/api/sessions/a/end')).toEqual({ status: 405 });
+    expect(parseRoute('GET', '/api/sessions/a/read')).toEqual({ status: 405 });
+    expect(isMutating({ kind: 'end', id: 'a' })).toBe(true);
+    expect(isMutating({ kind: 'read', id: 'a' })).toBe(true);
+  });
+
+  it("takes read's time as shown, if any", () => {
+    expect(parseReadBody({})).toEqual({});
+    expect(parseReadBody({ at: 17 })).toEqual({ at: 17 });
+    expect(parseReadBody({ at: 'soon' })).toMatchObject({ status: 400 });
+    expect(parseReadBody([])).toMatchObject({ status: 400 });
   });
 });

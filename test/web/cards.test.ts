@@ -1,8 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { toWebCard, webCards, webFolders, webGroup, webProjects } from '../../src/core/web/cards';
+import { cardById, STARTUP_MS, startingUp, toWebCard, webCards, webFolders, webGroup, webProjects, webTitle } from '../../src/core/web/cards';
 import type { SessionCard } from '../../src/core/sessions';
-import { attentionOrder } from '../../src/core/sessionsView';
-import { sortSessions } from '../../src/core/urgency';
 import type { Feature } from '../../src/core/worktrees';
 
 const NOW = 1_000_000_000;
@@ -27,27 +25,60 @@ const card = (id: string, over: Partial<SessionCard> = {}): SessionCard => ({
 });
 
 describe('webGroup', () => {
-  it('puts what needs you first: waiting, blocked, and done sessions you have not read', () => {
+  it('waits on you only while Claude waits for an answer: a question, plan or permission is open, or the turn failed', () => {
     const v = view(['a']);
-    expect(webGroup(card('a', { state: 'waiting' }), v)).toBe('needs');
-    expect(webGroup(card('a', { state: 'blocked' }), v)).toBe('needs');
-    expect(webGroup(card('a', { state: 'done' }), v)).toBe('needs');
+    expect(webGroup(card('a', { state: 'waiting', waitKind: 'question' }), v)).toBe('waiting');
+    expect(webGroup(card('a', { state: 'waiting', waitKind: 'permission' }), v)).toBe('waiting');
+    expect(webGroup(card('a', { state: 'blocked' }), v)).toBe('waiting');
+    expect(webGroup(card('a', { state: 'done' }), v)).toBe('unread');
     expect(webGroup(card('a', { state: 'working' }), v)).toBe('working');
-    expect(webGroup(card('a', { state: 'idle' }), v)).toBe('rest');
-    expect(webGroup(card('a', { state: 'unknown' }), v)).toBe('rest');
+    expect(webGroup(card('a', { state: 'idle' }), v)).toBe('earlier');
+    expect(webGroup(card('a', { state: 'unknown' }), v)).toBe('earlier');
     expect(webGroup(card('a', { state: 'parked' }), v)).toBe('parked');
   });
 
-  it('leaves a done session you have read in the rest, even when it asked a question', () => {
-    expect(webGroup(card('a', { state: 'done', asksQuestion: true }), view())).toBe('rest');
+  it('puts a done session you have read under earlier, even when it asked a question', () => {
+    expect(webGroup(card('a', { state: 'done', asksQuestion: true }), view())).toBe('earlier');
   });
 
-  it('leaves an unread done session not updated for idleMs in the rest (it sorts as idle)', () => {
-    expect(webGroup(card('a', { state: 'done', updatedAt: NOW - IDLE - 1 }), view(['a']))).toBe('rest');
+  it('keeps an unread done session unread however long ago it finished, unless you interrupted it', () => {
+    expect(webGroup(card('a', { state: 'done', updatedAt: NOW - IDLE - 1 }), view(['a']))).toBe('unread');
+    expect(webGroup(card('a', { state: 'done', endKind: 'interrupted' }), view(['a']))).toBe('earlier');
   });
 
   it('counts a done session waiting on background work as working', () => {
     expect(webGroup(card('a', { state: 'done', runsInBackground: true }), view(['a']))).toBe('working');
+  });
+});
+
+describe('webTitle', () => {
+  it("names a session as the Claude view does: a /rename or DevDesk's title, else its first prompt, then Claude Code's own", () => {
+    expect(webTitle(card('a', { name: 'Fix the build', nameByUser: true, prompt: '/greet Bob', firstPrompt: '/greet Ana' }))).toBe('Fix the build');
+    // Claude Code retitles a conversation as it goes (its ai-title): the name shown stays the first prompt.
+    expect(webTitle(card('a', { name: 'Fix the build', prompt: '/greet Bob', firstPrompt: '/greet Ana' }))).toBe('/greet Ana');
+    expect(webTitle(card('a', { name: 'add-plan-final2-file', prompt: '/greet Bob', firstPrompt: '/greet Ana' }))).toBe('/greet Ana');
+    expect(webTitle(card('a', { name: 'Fix the build' }))).toBe('Fix the build');
+    expect(webTitle(card('a', { insightTitle: 'Greeting test', prompt: '/greet Bob', firstPrompt: '/greet Ana' }))).toBe('Greeting test');
+  });
+
+  it('else by its first prompt, which stays while the prompts go on', () => {
+    const first = card('a', { prompt: '/greet Ana', firstPrompt: '/greet Ana' });
+    expect(webTitle(first)).toBe('/greet Ana');
+    expect(webTitle({ ...first, prompt: '/greet Bob' })).toBe('/greet Ana');
+  });
+
+  it('else by the latest prompt, else where it runs; on one line, at most 60 characters', () => {
+    expect(webTitle(card('a', { prompt: 'run the tests' }))).toBe('run the tests');
+    expect(webTitle(card('a', { cwd: '/w/app' }))).toBe('Claude in app');
+    const long = webTitle(card('a', { firstPrompt: `Summarize\n\nthe ${'very '.repeat(30)}long project` }));
+    expect(long.length).toBe(60);
+    expect(long.startsWith('Summarize the very')).toBe(true);
+    expect(long.endsWith('…')).toBe(true);
+  });
+
+  it('gives the latest prompt as the subtitle when it is not the title', () => {
+    expect(toWebCard(card('a', { prompt: '/greet Bob', firstPrompt: '/greet Ana' }), o)).toMatchObject({ title: '/greet Ana', prompt: '/greet Bob' });
+    expect(toWebCard(card('a', { prompt: '/greet Ana', firstPrompt: '/greet Ana' }), o)).not.toHaveProperty('prompt');
   });
 });
 
@@ -65,12 +96,14 @@ describe('toWebCard', () => {
       spin: true,
       feature: 'main',
       line: 'Running Bash',
+      prompt: 'fix it',
       group: 'working',
       updatedAt: NOW - 120_000,
       ago: '2m ago',
       pane: '%1',
       tmuxSession: 'cc-s1',
       canSend: true,
+      canEnd: true,
     });
   });
 
@@ -132,35 +165,42 @@ describe('webCards', () => {
   ];
   const v = view(['done-unread', 'done-stale', 'waiting']);
 
-  it('orders sessions exactly as the Claude view does (attentionOrder)', () => {
-    expect(webCards(cards, v).map((c) => c.id)).toEqual(attentionOrder(cards, v).map((c) => c.id));
-  });
-
-  it('follows devdesk.sessions.sort: urgency order, with its recently finished window', () => {
-    const u = { ...v, mode: 'urgency' as const, recentMs: 60_000, unreadFirst: true };
-    const ids = webCards(cards, u).map((c) => c.id);
-    expect(ids).toEqual(sortSessions(cards, u).map((c) => c.id));
-    expect(ids).not.toEqual(webCards(cards, v).map((c) => c.id));
-  });
-
-  it('puts unread done above working, and read done below it', () => {
-    expect(webCards(cards, v).map((c) => c.id)).toEqual([
-      'waiting',
-      'blocked',
-      'done-unread',
-      'working-new',
-      'working-old',
-      'done-read',
-      'asked-read',
-      'done-stale',
-      'idle-new',
-      'unknown',
+  it('lists the inbox: waiting on you, working, done unread, earlier, then not running; newest first in each', () => {
+    const all = [...cards, card('parked-old', { state: 'parked', endedAt: NOW - 9e6 }), card('parked-new', { state: 'parked', endedAt: NOW - 1e6 })];
+    expect(webCards(all, v).map((c) => [c.id, c.group])).toEqual([
+      ['blocked', 'waiting'],
+      ['waiting', 'waiting'],
+      ['working-new', 'working'],
+      ['working-old', 'working'],
+      ['done-unread', 'unread'],
+      ['done-stale', 'unread'],
+      ['idle-new', 'earlier'],
+      ['done-read', 'earlier'],
+      ['asked-read', 'earlier'],
+      ['unknown', 'earlier'],
+      ['parked-new', 'parked'],
+      ['parked-old', 'parked'],
     ]);
   });
 
-  it('groups match the order: needs, then working, then the rest', () => {
-    const groups = webCards(cards, v).map((c) => c.group);
-    expect(groups).toEqual(['needs', 'needs', 'needs', 'working', 'working', 'rest', 'rest', 'rest', 'rest', 'rest']);
+  it("orders working sessions by when their turn started, so a hook event doesn't move them", () => {
+    const a = card('a', { state: 'working', turnStartedAt: NOW - 100, updatedAt: NOW - 90_000 });
+    const b = card('b', { state: 'working', turnStartedAt: NOW - 50_000, updatedAt: NOW - 1 });
+    expect(webCards([a, b], v).map((c) => c.id)).toEqual(['a', 'b']);
+    expect(webCards([a, { ...b, updatedAt: NOW }], v).map((c) => c.id)).toEqual(['a', 'b']);
+  });
+
+  it('orders unread turns by when they finished, ties by id', () => {
+    const x = card('x', { state: 'done', turnEndedAt: NOW - 10 });
+    const y = card('y', { state: 'done', turnEndedAt: NOW - 5 });
+    const z = card('z', { state: 'done', turnEndedAt: NOW - 5 });
+    expect(webCards([x, z, y], view(['x', 'y', 'z'])).map((c) => c.id)).toEqual(['y', 'z', 'x']);
+  });
+
+  it('can end a session that runs in tmux, not a parked one or one outside tmux', () => {
+    expect(toWebCard(card('a'), o).canEnd).toBe(true);
+    expect(toWebCard(card('a', { state: 'parked' }), o)).not.toHaveProperty('canEnd');
+    expect(toWebCard(card('a', { tmuxSession: undefined }), o)).not.toHaveProperty('canEnd');
   });
 });
 
@@ -201,5 +241,34 @@ describe('toWebCard project', () => {
     const projects = [{ root: '/w/app', features: [] }];
     expect(toWebCard(card('s', { cwd: '/w/app/src', featureDir: undefined }), o, projects).project).toBe('/w/app');
     expect(toWebCard(card('s', { cwd: '/tmp', featureDir: undefined }), o, projects)).not.toHaveProperty('project');
+  });
+});
+
+describe('cardById', () => {
+  const cards = [card('s1', { tmuxPane: '%43', tmuxSession: 'cc-main-18', tmuxServer: 'uxlab' }), card('s2', { tmuxPane: '%44', tmuxSession: 'cc-main-19', tmuxServer: 'uxlab' })];
+  it('finds a card by its id, or a tmux:… id by the pane or tmux session it named (its id changed since)', () => {
+    expect(cardById(cards, 's2')?.id).toBe('s2');
+    expect(cardById(cards, 'tmux:uxlab:%43')?.id).toBe('s1');
+    expect(cardById(cards, 'tmux:uxlab:cc-main-19')?.id).toBe('s2');
+    // Another server's pane of the same number is another session.
+    expect(cardById(cards, 'tmux:devdesk:%43')).toBeUndefined();
+    expect(cardById(cards, 'tmux:uxlab:%99')).toBeUndefined();
+    expect(cardById(cards, 'nope')).toBeUndefined();
+  });
+});
+
+describe('startingUp', () => {
+  it('is a session started moments ago that no hook has said works or waits', () => {
+    expect(startingUp({ state: 'unknown', startedAt: NOW - 1000 }, NOW)).toBe(true);
+    expect(startingUp({ state: 'idle', sessionStartedAt: NOW - 1000 }, NOW)).toBe(true);
+    expect(startingUp({ state: 'working', startedAt: NOW - 1000 }, NOW)).toBe(false);
+    expect(startingUp({ state: 'waiting', startedAt: NOW - 1000 }, NOW)).toBe(false);
+    expect(startingUp({ state: 'unknown', startedAt: NOW - STARTUP_MS }, NOW)).toBe(false);
+    expect(startingUp({ state: 'unknown' }, NOW)).toBe(false);
+  });
+  it('says STARTING… on its card meanwhile', () => {
+    expect(toWebCard(card('a', { state: 'unknown', startedAt: NOW - 1000 }), o)).toMatchObject({ starting: true, label: 'STARTING…', spin: true });
+    expect(toWebCard(card('a', { state: 'idle', startedAt: NOW - 60_000 }), o)).toMatchObject({ label: 'READY' });
+    expect(toWebCard(card('a', { state: 'idle', startedAt: NOW - 60_000 }), o).starting).toBeUndefined();
   });
 });

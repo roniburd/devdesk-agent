@@ -2,7 +2,7 @@ import { appendFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { claudeTitle, ForkParentReader, MetaReader, MetaScan, parkedJob, parseForkParent, parseRegistryEntry, readRegistry, registryFor } from '../src/core/sessionInfo';
+import { claudeTitle, FIRST_PROMPT_MAX, ForkParentReader, MetaReader, MetaScan, parkedJob, parseForkParent, parseRegistryEntry, readRegistry, registryFor, userPrompt } from '../src/core/sessionInfo';
 
 const line = (o: object) => `${JSON.stringify(o)}\n`;
 
@@ -97,6 +97,7 @@ describe('MetaScan', () => {
     );
     expect(scan.meta).toEqual({
       startedAt: Date.parse('2026-10-29T10:00:00.000Z'),
+      firstPrompt: 'hi',
       aiTitle: 'second title',
       summary: 'You fixed the bug.',
       summaryAt: Date.parse('2026-10-29T12:00:00.000Z'),
@@ -111,6 +112,52 @@ describe('MetaScan', () => {
     expect(scan.meta.customTitle).toBeUndefined();
     scan.feed(bytes.subarray(cut));
     expect(scan.meta.customTitle).toBe('café ⑂ test');
+  });
+});
+
+describe('the first prompt', () => {
+  const user = (content: unknown, extra: object = {}) => line({ type: 'user', timestamp: '2026-10-29T10:00:00.000Z', message: { content }, ...extra });
+  const scan = (...lines: string[]) => {
+    const s = new MetaScan();
+    s.feed(Buffer.from(lines.join('')));
+    return s.meta.firstPrompt;
+  };
+
+  it("is the conversation's first prompt the user wrote, and stays as later prompts come", () => {
+    const s = new MetaScan();
+    s.feed(Buffer.from(user('Summarize the project') + line({ type: 'assistant', message: { content: [{ type: 'text', text: 'Sure' }] } })));
+    s.feed(Buffer.from(user('Now the tests')));
+    expect(s.meta.firstPrompt).toBe('Summarize the project');
+  });
+
+  it('is a slash command as typed when it runs a skill or prompt, not one of Claude Code\'s own (/clear)', () => {
+    const cmd = (name: string, args = '') => user(`<command-message>${name}</command-message>\n<command-name>/${name}</command-name>\n<command-args>${args}</command-args>`);
+    expect(scan(cmd('clear'), cmd('greet', 'Ana'), user('next'))).toBe('/greet Ana');
+    expect(scan(cmd('model', 'opus'), user('do it'))).toBe('do it');
+  });
+
+  it('skips what is not the user\'s words: notes, tool results, interrupts, a compacted summary, subagents', () => {
+    expect(
+      scan(
+        user('Caveat: the messages below…', { isMeta: true }),
+        user([{ type: 'tool_result', tool_use_id: 't', content: 'ok' }]),
+        user('[Request interrupted by user]'),
+        user('This session is being continued from a previous conversation that ran out of context.'),
+        user('sub task', { isSidechain: true }),
+        user('<local-command-stdout>hi</local-command-stdout>'),
+        user([{ type: 'text', text: 'Fix the login page' }]),
+      ),
+    ).toBe('Fix the login page');
+  });
+
+  it('is on one line, its pasted text unwrapped, and capped', () => {
+    expect(scan(user('<pasted_content id="1">line one\nline two</pasted_content>'))).toBe('line one line two');
+    expect(scan(user('x'.repeat(1000)))).toHaveLength(FIRST_PROMPT_MAX);
+  });
+
+  it('reads user lines only', () => {
+    expect(userPrompt({ type: 'assistant', message: { content: 'hi' } })).toBeUndefined();
+    expect(userPrompt({ type: 'user', message: { content: '  hello  ' } })).toBe('hello');
   });
 });
 

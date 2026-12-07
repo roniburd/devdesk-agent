@@ -118,12 +118,39 @@ export function sessionsOf(panes: readonly TmuxPane[]): TmuxSession[] {
 
 /** Every pane of every tmux session; empty when tmux is missing or no server is running. Tagged with `server` if given. */
 export async function listPanes(run: TmuxRunner, server?: string): Promise<TmuxPane[]> {
+  let panes: TmuxPane[];
   try {
-    const panes = parsePanes(await run(['list-panes', '-a', '-F', LIST_FORMAT]));
-    return server === undefined ? panes : panes.map((p) => ({ ...p, server }));
+    panes = parsePanes(await run(['list-panes', '-a', '-F', LIST_FORMAT]));
   } catch {
     return [];
   }
+  if (panes.some((p) => p.attached)) {
+    // `session_attached` counts web access's screen watchers too: a session only they watch is not attached.
+    const watched = await run(['list-clients', '-F', CLIENTS_FORMAT]).then(
+      (out) => attachedSessions(out),
+      () => undefined,
+    );
+    if (watched) panes = panes.map((p) => (p.attached && !watched.has(p.session) ? { ...p, attached: false } : p));
+  }
+  return server === undefined ? panes : panes.map((p) => ({ ...p, server }));
+}
+
+export const CLIENTS_FORMAT = ['#{client_session}', '#{client_flags}'].join(FIELD_SEP);
+
+/**
+ * The sessions some client is attached to, from `list-clients -F CLIENTS_FORMAT`, leaving out web access's screen
+ * watchers: control-mode clients with `ignore-size` (src/web/screenStream.ts), which only read the pane.
+ */
+export function attachedSessions(out: string): Set<string> {
+  const sessions = new Set<string>();
+  for (const line of out.split('\n')) {
+    if (!line) continue;
+    const [session, flags = ''] = line.split(FIELD_SEP);
+    const f = flags.split(',');
+    if (f.includes('control-mode') && f.includes('ignore-size')) continue;
+    sessions.add(session);
+  }
+  return sessions;
 }
 
 export const serverOf = (p: { server?: string }) => p.server ?? DEFAULT_SERVER;

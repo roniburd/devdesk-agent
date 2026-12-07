@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { commandRow, isInternal, menuCommands, needsArgument, runsFromMenu, slashTrigger } from '../src/core/commandMenu';
 import { filterCommands, parseCliCommands, type SlashCommand, withBuiltins } from '../src/core/slashCommands';
+import { ownFirst } from '../src/core/commandFilter';
 
 /** The `/` list a 2.1.316 CLI gives on Bedrock, with the board's catalog (see cliStream.test.ts). */
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/initialize.json', import.meta.url), 'utf8'));
@@ -203,3 +204,18 @@ describe('slashTrigger', () => {
     expect(slashTrigger('/btw why /si')).toBeUndefined();
   });
 });
+
+describe('ownFirst', () => {
+  const cmds: SlashCommand[] = [
+    { name: 'clear', description: '', origin: 'built-in' },
+    { name: 'acme:deploy', description: '', origin: 'acme' },
+    { name: 'mine', description: '', origin: 'user' },
+    { name: 'hello', description: '', origin: 'project' },
+  ];
+  it("puts the project's own commands first, then the user's, the built-ins and plugins'", () => {
+    expect(filterCommands(cmds, '', 50, ownFirst).map((m) => m.command.name)).toEqual(['hello', 'mine', 'clear', 'acme:deploy']);
+    // The board keeps the built-ins first.
+    expect(filterCommands(cmds, '').map((m) => m.command.name)).toEqual(['clear', 'acme:deploy', 'mine', 'hello']);
+  });
+});
+

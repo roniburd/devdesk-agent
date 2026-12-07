@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { claudeIsWorking, claudePromptIsEmpty } from '../src/core/claudePrompt';
 import type { SessionCard } from '../src/core/sessions';
-import { currentCard, missingArgument, runningSessions, sendBlocker, sessionPicks, WHILE_WORKING } from '../src/core/sessionSend';
+import { claudeWorking, currentCard, missingArgument, replyBlocker, runningSessions, sendBlocker, sessionPicks, WHILE_WORKING } from '../src/core/sessionSend';
 import { commandLine, commandParts, INERT_ESCAPE, paneTarget, PASTE_BYTES_PER_MS, pasteArgs, pasteBufferName, pastedText, pasteSubmitDelayMs, typeArgs, typedLine } from '../src/core/tmux';
 
 const card = (id: string, over: Partial<SessionCard> = {}): SessionCard => ({
@@ -236,5 +236,29 @@ describe('currentCard', () => {
   it('does not match a pane of another server, and keeps the picked card when nothing matches', () => {
     expect(currentCard([card('sid-1', { tmuxServer: 'other' })], picked)).toBe(picked);
     expect(currentCard([], picked)).toBe(picked);
+  });
+});
+
+describe('replyBlocker', () => {
+  const idle = { empty: true, working: false };
+  const busy = { empty: true, working: true };
+  it('lets a plain reply go while Claude works: Claude Code queues it', () => {
+    expect(replyBlocker(card('a', { state: 'working' }), 'also do the docs', idle)).toBeUndefined();
+    expect(replyBlocker(card('a'), 'also do the docs', busy)).toBeUndefined();
+  });
+  it('still needs an empty prompt and no copy mode', () => {
+    expect(replyBlocker(card('a', { state: 'working' }), 'hi', { empty: false, working: true })).toMatch(/not at an empty prompt/);
+    expect(replyBlocker(card('a'), 'hi', { ...idle, inMode: true })).toMatch(/copy mode/);
+  });
+  it('refuses a /command while Claude works, unless it is harmless then', () => {
+    expect(replyBlocker(card('a', { state: 'working' }), '/compact', idle)).toBe('"Session a" is working: send /compact when it is done.');
+    expect(replyBlocker(card('a'), '/Clear', busy)).toMatch(/is working: send \/Clear/);
+    expect(replyBlocker(card('a', { state: 'working' }), '/btw why?', idle)).toBeUndefined();
+    expect(replyBlocker(card('a'), '/compact', idle)).toBeUndefined();
+  });
+  it('is claudeWorking by the hooks or the screen', () => {
+    expect(claudeWorking(card('a', { state: 'working' }), idle)).toBe(true);
+    expect(claudeWorking(card('a'), busy)).toBe(true);
+    expect(claudeWorking(card('a'), idle)).toBe(false);
   });
 });

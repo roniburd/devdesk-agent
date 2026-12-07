@@ -1,5 +1,6 @@
 import type { SharedMemento } from './state/sharedMemento';
 import * as vscode from 'vscode';
+import { cardSignature } from './core/sessionsView';
 import type { BoardPanel } from './boardPanel';
 import type { CliBridge } from './devdeskCli';
 import type { WorkerHub } from './workers';
@@ -125,6 +126,11 @@ export function testApi(
     selectedSessionId: () => sessionsTree.selectedSessionId(),
     /** The ids of the sessions the Claude view shows as unread. */
     unreadIds: () => [...sessionsTree.state.unreadIds],
+    /** The read mark (`cardSignature`) of a listed session as it shows now, as web access's read.json keeps it. */
+    signatureOf: (id: string) => {
+      const card = sessionsTree.state.cards.find((c) => c.id === id);
+      return card ? cardSignature(card) : undefined;
+    },
     /** The Claude view's session nodes, as a right-click on a multi-selection passes them to a command. */
     claudeSessionNodes: () =>
       sessionsTree

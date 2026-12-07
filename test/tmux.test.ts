@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { promptArg, shellQuote } from '../src/core/shell';
-import { fitsTmuxCommandLine, scriptedCommand, attachArgs, attachMessage, shellPrinting, CLAUDE_CHILD_ENV_KEYS, launchTags, claudeShellCommand, defaultTmuxInstallCommand, forkArgs, tmuxInstalled, tmuxOptions, isSessionId, DEFAULT_SERVER, isPaneId, isServerName, serverArgs, LIST_FORMAT, listPanes, listSessions, isNumberedSession, nextSessionName, parsePanes, sessionLabel, sessionName, sessionsOf } from '../src/core/tmux';
+import { fitsTmuxCommandLine, scriptedCommand, attachArgs, attachMessage, shellPrinting, CLAUDE_CHILD_ENV_KEYS, launchTags, claudeShellCommand, defaultTmuxInstallCommand, forkArgs, tmuxInstalled, tmuxOptions, isSessionId, DEFAULT_SERVER, isPaneId, isServerName, serverArgs, LIST_FORMAT, attachedSessions, listPanes, listSessions, isNumberedSession, nextSessionName, parsePanes, sessionLabel, sessionName, sessionsOf } from '../src/core/tmux';
 
 const wt = (name: string) => ({ name, dir: `/w/worktrees/${name}`, isMain: false });
 
@@ -61,6 +61,29 @@ describe('parsePanes / listPanes', () => {
     expect(await listPanes(async () => { throw new Error('no server'); })).toEqual([]);
     expect(parsePanes('cc-a|^|0|^|%9|^|zsh|^|4242\n')).toEqual([{ session: 'cc-a', paneId: '%9', attached: false, command: 'zsh', pid: 4242 }]);
     expect(parsePanes('my sess|^|1|^|%2|^|zsh|^|7|^|/w/odd|^|dir\n')[0]).toMatchObject({ session: 'my sess', pid: 7, cwd: '/w/odd|^|dir' });
+  });
+});
+
+describe("attached: web access's screen watchers don't count", () => {
+  it('leaves out control-mode clients with ignore-size, and keeps every other client', () => {
+    const out = ['cc-a|^|attached,focused,control-mode,ignore-size,UTF-8', 'cc-b|^|attached,focused,UTF-8', 'cc-c|^|attached,control-mode,UTF-8', 'cc-d|^|attached,ignore-size,read-only'].join('\n');
+    expect([...attachedSessions(out)]).toEqual(['cc-b', 'cc-c', 'cc-d']);
+  });
+
+  it('marks a session only a watcher attaches to as not attached, and asks for clients only when one is', async () => {
+    const calls: string[][] = [];
+    const run = async (args: string[]) => {
+      calls.push(args);
+      if (args[0] === 'list-clients') return 'cc-a|^|attached,control-mode,ignore-size\ncc-b|^|attached,focused\n';
+      return 'cc-a|^|1|^|%1|^|claude\ncc-b|^|1|^|%2|^|claude\ncc-c|^|0|^|%3|^|claude\n';
+    };
+    expect((await listPanes(run)).map((p) => [p.session, p.attached])).toEqual([['cc-a', false], ['cc-b', true], ['cc-c', false]]);
+    expect(calls.map((c) => c[0])).toEqual(['list-panes', 'list-clients']);
+    calls.length = 0;
+    await listPanes(async (args) => (calls.push(args), 'cc-c|^|0|^|%3|^|claude\n'));
+    expect(calls.map((c) => c[0])).toEqual(['list-panes']);
+    // Clients that cannot be listed: session_attached as tmux says it.
+    expect((await listPanes(async (args) => { if (args[0] === 'list-clients') throw new Error('x'); return 'cc-a|^|1|^|%1|^|claude\n'; }))[0].attached).toBe(true);
   });
 });
 

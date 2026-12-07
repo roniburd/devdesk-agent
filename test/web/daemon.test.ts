@@ -242,24 +242,27 @@ describe('web access daemon (header auth, tunnel)', () => {
     expect(cards).toEqual([expect.objectContaining({ id: 'sess-1', pane: '%1', canSend: true })]);
   });
 
-  it('serves the default view, the terminal script, and guards the terminal routes', async () => {
-    const settings = await call(d.port, { path: '/api/settings', headers: as('roni') });
-    expect(JSON.parse(settings.body)).toEqual({ sessionView: 'transcript' });
-    expect((await call(d.port, { path: '/api/settings' })).status).toBe(403);
-    const js = await call(d.port, { path: '/term.js', headers: as('roni') });
-    expect(js.status).toBe(200);
-    expect(js.headers['content-type']).toMatch(/javascript/);
-    expect(js.body).toContain('DevdeskXterm');
-    expect((await call(d.port, { path: '/term.css', headers: as('roni') })).body).toContain('.xterm');
-    // The stream resizes the session's window: not from another site, nor for anyone not allowed.
-    const cross = await call(d.port, { path: '/api/sessions/sess-1/term?cols=40&rows=20', headers: { ...as('roni'), 'sec-fetch-site': 'cross-site' } });
+  it("answers a new session's first link (tmux:<server>:<pane>) with the session under its id now, a reload included", async () => {
+    const r = await call(d.port, { path: `/api/sessions/${encodeURIComponent('tmux:devdesk:%1')}`, headers: as('roni') });
+    expect(r.status).toBe(200);
+    expect(JSON.parse(r.body).card.id).toBe('sess-1');
+    expect((await call(d.port, { path: `/api/sessions/${encodeURIComponent('tmux:devdesk:%9')}`, headers: as('roni') })).status).toBe(404);
+  });
+
+  it('has no settings, terminal script or terminal routes any more, and guards the screen stream', async () => {
+    for (const path of ['/api/settings', '/term.js', '/term.css', '/api/sessions/sess-1/term']) expect((await call(d.port, { path, headers: as('roni') })).status, path).toBe(404);
+    expect((await post(d.port, '/api/sessions/sess-1/term/input', { term: 'abcdefgh1234', data: 'x' })).status).toBe(404);
+    expect((await post(d.port, '/api/sessions/sess-1/term/resize', { term: 'abcdefgh1234', cols: 40, rows: 20 })).status).toBe(404);
+    // The screen stream: not from another site, nor for anyone not allowed.
+    const cross = await call(d.port, { path: '/api/sessions/sess-1/screen', headers: { ...as('roni'), 'sec-fetch-site': 'cross-site' } });
     expect(cross.status).toBe(403);
-    expect((await call(d.port, { path: '/api/sessions/sess-1/term' })).status).toBe(403);
-    // Input needs the page's Origin, and an open terminal.
-    expect((await post(d.port, '/api/sessions/sess-1/term/input', { term: 'abcdefgh1234', data: 'x' }, { origin: 'http://evil.example' })).status).toBe(403);
-    const closed = await post(d.port, '/api/sessions/sess-1/term/input', { term: 'abcdefgh1234', data: 'x' });
-    expect(closed.status, closed.body).toBe(410);
-    expect(await tmuxCalls()).not.toContainEqual(expect.stringMatching(/-H/));
+    expect((await call(d.port, { path: '/api/sessions/sess-1/screen' })).status).toBe(403);
+    expect((await call(d.port, { path: '/api/sessions/nope/screen', headers: as('roni') })).status).toBe(404);
+    // An Origin that is not the page's, with no Sec-Fetch-Site (an older browser): refused too, on both streams.
+    for (const path of ['/api/sessions/sess-1/screen', '/api/events']) {
+      expect((await call(d.port, { path, headers: { ...as('roni'), origin: 'http://evil.example' } })).status, path).toBe(403);
+    }
+    expect(await tmuxCalls()).not.toContainEqual(expect.stringMatching(/-H|refresh-client|resize/));
   });
 
   it('refuses a Host it does not answer on', async () => {
@@ -295,8 +298,36 @@ describe('web access daemon (header auth, tunnel)', () => {
   it('presses only the fixed keys', async () => {
     expect((await post(d.port, '/api/sessions/sess-1/key', { key: 'Escape' })).status).toBe(200);
     expect(await tmuxCalls()).toContain('send-keys -t %1 Escape');
-    expect((await post(d.port, '/api/sessions/sess-1/key', { key: 'C-c' })).status).toBe(400);
+    expect((await post(d.port, '/api/sessions/sess-1/key', { key: 'C-z' })).status).toBe(400);
+    expect(await tmuxCalls()).not.toContain('send-keys -t %1 C-z');
+    // Ctrl+C at Claude's empty prompt, idle, would only start to exit it.
+    expect((await post(d.port, '/api/sessions/sess-1/key', { key: 'C-c', tray: true })).status).toBe(409);
     expect(await tmuxCalls()).not.toContain('send-keys -t %1 C-c');
+  });
+
+  it("ends a session only for an allowed user, from the page's Origin, by killing its tmux session", async () => {
+    expect((await post(d.port, '/api/sessions/sess-1/end', {}, { origin: 'http://evil.example' })).status).toBe(403);
+    expect((await post(d.port, '/api/sessions/sess-1/end', {}, as('mallory'))).status).toBe(403);
+    expect((await post(d.port, '/api/sessions/sess-1/end', {}, { 'content-type': 'text/plain' })).status).toBe(415);
+    expect((await call(d.port, { method: 'GET', path: '/api/sessions/sess-1/end', headers: as('roni') })).status).toBe(405);
+    expect((await post(d.port, '/api/sessions/nope/end', {})).status).toBe(404);
+    expect(await tmuxCalls()).not.toContain('kill-session -t =cc-repo');
+    const ok = await post(d.port, '/api/sessions/sess-1/end', {});
+    expect(ok.status, ok.body).toBe(200);
+    expect(await tmuxCalls()).toContain('kill-session -t =cc-repo');
+    expect(d.stderr()).toMatch(/POST end sess-1 200 user=roni/);
+  });
+
+  it("keeps each user's read marks in read.json: a first visit counts what is there as read, and opening a session marks it", async () => {
+    const first = JSON.parse((await call(d.port, { path: '/api/sessions', headers: as('roni') })).body).cards as { id: string; group: string; updatedAt: number }[];
+    expect(first.find((c) => c.id === 'sess-1')).toMatchObject({ group: 'earlier' });
+    expect((await post(d.port, '/api/sessions/sess-1/read', { at: 'x' })).status).toBe(400);
+    expect((await post(d.port, '/api/sessions/sess-1/read', {}, { origin: 'http://evil.example' })).status).toBe(403);
+    const ok = await post(d.port, '/api/sessions/sess-1/read', { at: first[0].updatedAt });
+    expect(ok.status, ok.body).toBe(200);
+    const saved = JSON.parse(await readFile(join(d.stateDir, 'web', 'read.json'), 'utf8'));
+    expect(saved.version).toBe(1);
+    expect(saved.users.roni.map((e: [string, string]) => e[0])).toContain('sess-1');
   });
 
   it('404s an unknown session and 405s a wrong method', async () => {

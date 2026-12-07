@@ -71,7 +71,11 @@ function composerLine(lines: Cell[][]): number {
 function promptLine(lines: Cell[][]): number {
   const composer = composerLine(lines);
   if (composer >= 0) return composer;
-  for (let i = lines.length - 1; i > 0; i--) if (text(lines[i]).trimStart().startsWith('❯') && isRule(lines[i - 1])) return i;
+  // Not a dialog's numbered row under a rule (AskUserQuestion's `❯ 5. Chat about this`, with the cursor on it).
+  for (let i = lines.length - 1; i > 0; i--) {
+    const t = text(lines[i]).trimStart();
+    if (t.startsWith('❯') && !/^❯\s+\d{1,2}\.\s/.test(t) && isRule(lines[i - 1])) return i;
+  }
   return -1;
 }
 

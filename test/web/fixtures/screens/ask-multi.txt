@@ -1,0 +1,23 @@
+
+❯ Use the AskUserQuestion tool to ask me two questions in one call: which language to greet in
+  (English, Spanish, French) and, multi-select, which toppings I like (cheese, olives, basil,
+  mushrooms). Then greet me.
+────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☒ Language  ☒ Toppings  ✔ Submit  →
+
+Which toppings do you like?
+
+  1. [ ] Cheese
+         Cheese topping
+  2. [✔] Olives
+         Olives topping
+  3. [ ] Basil
+         Basil topping
+  4. [✔] Mushrooms
+         Mushrooms topping
+❯ 5. [✔] pepperoni
+     Submit
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  6. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · ctrl+g to edit in VS Code · Esc to cancel

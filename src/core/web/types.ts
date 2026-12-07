@@ -1,22 +1,24 @@
 import type { SessionState } from '../sessions';
 import type { StateLook } from '../stateLooks';
+import type { ClaudeMode } from './claudeMode';
 
 /**
- * The web access JSON API, shared by the daemon (`src/web`) and the page (`src/web/page`). Only `WEB_KEYS` and `SESSION_VIEWS` (and isSessionView) are values,
+ * The web access JSON API, shared by the daemon (`src/web`) and the page (`src/web/page`). Only `WEB_KEYS`, `DIALOG_KEYS` and `TRAY_KEYS` are values,
  * so the page can import this file without pulling in Node code.
  */
 
 export type WebTone = 'yellow' | 'orange' | 'red' | 'blue' | 'green' | 'purple' | 'dim';
 /**
- * needs: waiting, blocked, or a finished turn that asks a question; working; rest; parked: no longer running (opening
- * one resumes it). The list's sections, in this order.
+ * The inbox's groups, in this order (`webGroup` in cards.ts): waiting (a question, plan or permission is open, or the
+ * turn failed: Claude waits for you), working, unread (a finished turn you have not opened since), earlier (read, idle),
+ * parked (no longer running: opening one resumes it).
  */
-export type WebGroup = 'needs' | 'working' | 'rest' | 'parked';
+export type WebGroup = 'waiting' | 'working' | 'unread' | 'earlier' | 'parked';
 
 export interface WebCard {
   /** SessionCard.id (session id, or tmux:<server>:<pane|session>); URL-encode it in paths. */
   id: string;
-  /** sessionTitle(card) */
+  /** webTitle(card): the session's name, else its first prompt; it stays while the conversation goes on. */
   title: string;
   state: SessionState;
   /** stateLook(card, { now, stuckMs }) */
@@ -33,6 +35,8 @@ export interface WebCard {
   feature?: string;
   /** askSummary || liveStatus || detail, oneLine'd, truncated to 200. */
   line: string;
+  /** The latest prompt (one line, at most 200), when it is not the title. */
+  prompt?: string;
   group: WebGroup;
   updatedAt?: number;
   /** timeAgo(updatedAt, now) */
@@ -42,10 +46,19 @@ export interface WebCard {
   tmuxSession?: string;
   /** !!paneTarget(card) && !claudeGone(card) */
   canSend: boolean;
+  /** It runs in a tmux session, which End ends (POST api/sessions/<id>/end), as End in the Claude view does. */
+  canEnd?: true;
+  /** When the hooks saw the turn under way start (ms); absent when unknown. */
+  turnStartedAt?: number;
   /** A parked session with a known conversation: opening it resumes it (POST api/sessions/<id>/resume). */
   resumable?: true;
   /** The root of the project it works in (projectOf); absent when it works in none of them. */
   project?: string;
+  /**
+   * It started moments ago and no hook has said what it does yet (`startingUp`): its label says STARTING…, its screen
+   * counts as a dialog only when one is known for sure, and the page switches no tab for it.
+   */
+  starting?: true;
 }
 
 export interface CardsResponse {
@@ -53,11 +66,43 @@ export interface CardsResponse {
   at: number;
 }
 
-export type TurnKind = 'user' | 'assistant' | 'tool';
+/**
+ * The user's words (a slash command as typed: `/greet Ana`), Claude's text, a tool call, what a command run in Claude
+ * Code printed (`/context`), a note of Claude Code's own (`Interrupted`), or what you answered Claude's questions or plan
+ * with ('answer', after the tool call: `Which language? → Spanish`, `Plan approved`).
+ */
+export type TurnKind = 'user' | 'assistant' | 'tool' | 'output' | 'system' | 'answer';
+/** A tool call's outcome: running until its result is in the transcript. */
+export type ToolState = 'running' | 'done' | 'error';
 /** One transcript entry: the user's words, Claude's text, or one line per tool call (`- Bash npm test`). */
 export interface Turn {
   kind: TurnKind;
   text: string;
+  /** Stable across reads: the transcript line's uuid (with the block's index in an assistant line); absent without one. */
+  id?: string;
+  /** A tool call's. */
+  state?: ToolState;
+  /** A prompt's or note's time (ms), from its transcript line. */
+  at?: number;
+  /** A message sent while Claude worked, taken in during its turn: it starts no turn of its own. */
+  queued?: true;
+  /** A note's text shown folded under it (the summary of a compacted conversation). */
+  detail?: string;
+  /** A tool call's: what it works on, the command first (`wc -l src/*.js`), as the status strip shows it. */
+  arg?: string;
+  /** A tool call's name (`Read`, `Bash`). */
+  tool?: string;
+  /** A tool call's own description of itself (Bash's `description`), shown under its line. */
+  note?: string;
+  /** What the call returned, as text: its first TOOL_RESULT_LINES lines (at most TOOL_RESULT_CHARS characters). */
+  result?: string;
+  /** How many lines the whole result had, when `result` holds fewer. */
+  resultLines?: number;
+  /** An Edit's or a Write's change, from the call's input: lines starting `-` (removed) or `+` (added), capped. */
+  diff?: string[];
+  /** How many lines an Edit or Write added and removed (all of them, not only those `diff` holds). */
+  added?: number;
+  removed?: number;
 }
 
 /** A run of screen text with one style. Colours: 0–255 (xterm palette) or `#rrggbb`. */
@@ -96,7 +141,88 @@ export interface SessionDetail {
   dir?: string;
   /** How Claude's turn goes, while its spinner shows or the hooks say it works (see `workProgress`). */
   progress?: WorkProgress;
+  /**
+   * The open question or dialog as choices to tap (core/web/answerSheet.ts), when the page can answer it with
+   * POST api/sessions/<id>/answer; absent when none is open or the screen is not as the sheet expects (the page
+   * shows the dialog keys then).
+   */
+  sheet?: AnswerSheet;
+  /** How many numbered rows the open dialog shows (for the dialog keys' digits); absent when none could be read. */
+  choices?: number;
+  /** Claude's permission mode, from the status line under its prompt (`claudeMode`); absent when no prompt shows. */
+  mode?: ClaudeMode;
+  /** The model, effort and context the session runs with, as far as its transcript and screen tell (`sessionMeta`). */
+  meta?: SessionMeta;
 }
+
+/** What `sessionMeta` (core/web/sessionMeta.ts) reads; each absent when unknown. */
+export interface SessionMeta {
+  /** `Opus 5.5`, from the model id the last request named. */
+  model?: string;
+  /** The reasoning effort the last request asked for (`medium`). */
+  effort?: string;
+  /** How full the context window is (0–100), as Claude's status line under its prompt shows it. */
+  contextPct?: number;
+  /** How many tokens the last reply's context took, from its usage (when no percentage shows). */
+  contextTokens?: number;
+}
+
+/** A choice of an answer sheet. */
+export interface SheetOption {
+  label: string;
+  description?: string;
+  /** A choice that grants more than this once (auto mode, "don't ask again", bypass permissions): a one-tap sheet asks for a second tap (`riskyChoice`). */
+  confirm?: true;
+}
+/** One of an AskUserQuestion's questions, from the tool call's input. */
+export interface SheetQuestion {
+  question: string;
+  header: string;
+  multiSelect: boolean;
+  options: SheetOption[];
+}
+/** The tool call a permission prompt asks about, from the transcript: `Bash` and its command, an Edit and its change. */
+export interface SheetCall {
+  name: string;
+  /** The command, the file path, the URL. */
+  arg?: string;
+  /** A short description (Bash's `description`). */
+  note?: string;
+  /** An edit's lines, each `-` (removed), `+` (added) or ` ` first; capped. */
+  diff?: string[];
+}
+/**
+ * question: AskUserQuestion's questions (from its input); plan: ExitPlanMode's plan, with the choices Claude Code's
+ * screen offers (`feedback`: the one that takes what to change); dialog: any other numbered (or cursor) list on the
+ * screen, a permission prompt with the tool call it asks about. `key` changes when the sheet does.
+ */
+export type AnswerSheet =
+  | { kind: 'question'; key: string; tool: string; questions: SheetQuestion[] }
+  | { kind: 'plan'; key: string; tool: string; plan: string; options: SheetOption[]; feedback?: number }
+  | { kind: 'dialog'; key: string; title: string; prompt?: string; body: string[]; options: SheetOption[]; call?: SheetCall }
+  /** A question or plan whose tool call has not reached the transcript yet: the page waits a moment for it. */
+  | { kind: 'wait'; key: string };
+
+/** A question's answer: the options picked (indexes into its options), and/or your own text ("Type something"). */
+export interface QuestionAnswer {
+  choices: number[];
+  text?: string;
+}
+/**
+ * POST api/sessions/<id>/answer: the daemon presses Claude Code's keys for it, step by step, checking the screen after
+ * each (409 when it is not as expected). question: every question's answer; chat: "Chat about this"; plan and dialog:
+ * the choice (index) with its label as the sheet showed it, and for the plan's feedback choice what to change. Every
+ * request names its sheet (`sheet`, its key), so an answer meant for one dialog never answers the next.
+ */
+export type AnswerRequest = (
+  | { kind: 'question'; tool: string; answers: QuestionAnswer[] }
+  | { kind: 'chat'; tool: string }
+  | { kind: 'plan'; tool: string; choice: number; label: string; text?: string }
+  | { kind: 'dialog'; choice: number; label: string }
+) & {
+  /** The answered sheet's `key`: the daemon refuses the answer when the question or dialog open now has another. */
+  sheet: string;
+};
 
 /** Claude's spinner as core/claudePrompt.ts's `claudeSpinner` reads it; seconds from the hooks' turn start without one. */
 export interface WorkProgress {
@@ -129,35 +255,53 @@ export interface ProjectsResponse {
   projects: WebProject[];
 }
 
+/** POST api/sessions/<id>/read: the page opened the session; `at`, its card's `updatedAt` as shown. */
+export interface ReadRequest {
+  at?: number;
+}
+
 /** 1..MAX_TEXT_BYTES (65536) UTF-8 bytes. */
 export interface SendRequest {
   text: string;
 }
-/** The page's view of a session: the transcript with a reply box, or the experimental terminal (core/web/terminal.ts). */
-export const SESSION_VIEWS = ['transcript', 'terminal-experimental'] as const;
-export type SessionView = (typeof SESSION_VIEWS)[number];
-export const isSessionView = (v: unknown): v is SessionView => typeof v === 'string' && (SESSION_VIEWS as readonly string[]).includes(v);
-
-/** GET api/settings: what the page shows by default (devdesk.web.sessionView); each browser may choose its own. */
-export interface SettingsResponse {
-  sessionView: SessionView;
-}
-
-/** POST api/sessions/<id>/term/input and …/term/resize. `term`: the id the stream's `hello` event gave. */
-export interface TermInputRequest {
-  term: string;
-  data: string;
-}
-export interface TermResizeRequest {
-  term: string;
+/**
+ * One event of GET api/sessions/<id>/screen (`event: screen`), the live Screen tab: the pane's screen with up to
+ * SCREEN_HISTORY lines of history above it, as what changed since the stream's last frame: drop `drop` lines from the
+ * top of the lines the page has, keep the next `keep`, then append `lines`. The stream's first frame is whole (drop 0,
+ * keep 0). `cols` and `rows`: the pane's size, which the page fits its font to. The stream ends with `event: end`
+ * (`ScreenEnd`).
+ */
+export interface ScreenFrame {
   cols: number;
   rows: number;
+  drop: number;
+  keep: number;
+  lines: ScreenLine[];
+}
+/** Why the screen stream ended: `idle` (open for SCREEN_IDLE_MS), `busy` (too many open), `ended`, or tmux failed. */
+export interface ScreenEnd {
+  reason: string;
+  code: 'idle' | 'busy' | 'ended' | 'failed';
 }
 
-export const WEB_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'Enter', 'Escape', 'Up', 'Down'] as const;
+/**
+ * The keys the page may press, as tmux names them: a dialog's choices, its arrows and Enter (refused while no dialog is
+ * open, so a late tap never types into Claude's prompt), Escape (also to interrupt), Tab, Shift+Tab (`BTab`), Ctrl+C
+ * (`C-c`), and `clear`, which empties Claude's prompt (what is typed there), not a key of its own.
+ */
+export const WEB_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'Enter', 'Escape', 'Up', 'Down', 'Left', 'Right', 'Tab', 'BTab', 'C-c', 'clear'] as const;
 export type WebKey = (typeof WEB_KEYS)[number];
+/** The keys that answer a dialog: refused when none is open. */
+export const DIALOG_KEYS: ReadonlySet<WebKey> = new Set(['1', '2', '3', '4', '5', '6', '7', '8', '9', 'Enter', 'Up', 'Down', 'Left', 'Right']);
+/** The Keys tray's keys (next to the reply box's `/`): sent with `tray`, they go to the prompt too, not only to a dialog. */
+export const TRAY_KEYS: readonly WebKey[] = ['Escape', 'Up', 'Down', 'Left', 'Right', 'Tab', 'BTab', 'C-c', 'clear'];
+/**
+ * `tray`: tapped in the Keys tray, where the arrows are meant for whatever shows (a dialog, or Claude's prompt, where
+ * ↑ ↓ go through earlier prompts and ← → move the cursor), so they are not refused without a dialog.
+ */
 export interface KeyRequest {
   key: WebKey;
+  tray?: boolean;
 }
 /**
  * prompt may be ''; <= MAX_TEXT_BYTES. mode, model and effort as `ComposerResponse` offers them (absent: the default
@@ -193,6 +337,9 @@ export interface WebModel {
 export interface WebMode {
   name: string;
   description: string;
+  /** The model and effort its arguments start Claude with (`--model haiku`), what the pills' Default means then. */
+  model?: string;
+  effort?: string;
 }
 /** GET api/composer?dir=…: what the prompt box offers for a session in that folder. */
 export interface ComposerResponse {
@@ -222,4 +369,6 @@ export interface ResumeResponse {
 }
 export interface OkResponse {
   ok: true;
+  /** A reply sent while Claude works: Claude Code queues it and takes it in when it can. */
+  queued?: true;
 }

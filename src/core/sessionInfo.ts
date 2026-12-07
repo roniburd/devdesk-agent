@@ -1,7 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { GrowingFiles, isFiniteNumber, LineScan, parseObject, readJsonFiles } from './json';
+import { BUILTINS, classifySubmission } from './builtins';
+import { promptText } from './insights';
 import type { SessionCard } from './sessions';
+import { promptLine, slashCommand, truncate } from './text';
 
 /**
  * What Claude Code itself says about a session, beyond the hook records: the name the agent view shows and the
@@ -87,6 +90,39 @@ export interface TranscriptMeta {
   summary?: string;
   summaryAt?: number;
   startedAt?: number;
+  /** The conversation's first prompt (`firstPrompt`), on one line and at most FIRST_PROMPT_MAX characters. */
+  firstPrompt?: string;
+}
+
+/** How much of a first prompt is kept. */
+export const FIRST_PROMPT_MAX = 300;
+const INTERRUPTED = /^\[Request interrupted by user/;
+const CONTINUED = /^\s*This session is being continued from a previous conversation/i;
+
+/**
+ * The prompt a transcript line holds, when it is one the user wrote: their words (`promptText`), or a slash command
+ * that is not one of Claude Code's own (`/greet Ana`, a skill); undefined for anything else (a tool result, a note Claude
+ * Code added, `/clear`, an interrupt, a compacted conversation's summary, a subagent's line).
+ */
+export function userPrompt(o: Record<string, unknown>): string | undefined {
+  if (o.type !== 'user' || o.isMeta === true || o.isSidechain === true || o.isCompactSummary === true) return undefined;
+  const content = (o.message as { content?: unknown } | undefined)?.content;
+  const raw =
+    typeof content === 'string'
+      ? content
+      : Array.isArray(content)
+        ? content
+            .filter((b) => (b as { type?: unknown } | null)?.type === 'text')
+            .map((b) => String((b as { text?: unknown }).text ?? ''))
+            .join('\n')
+        : '';
+  const command = slashCommand(raw);
+  if (command) {
+    const kind = classifySubmission(command, BUILTINS).kind;
+    return kind === 'text' || kind === 'unknown' || kind === 'F' ? command : undefined;
+  }
+  const text = promptText(content);
+  return text && !INTERRUPTED.test(text) && !CONTINUED.test(text) ? text : undefined;
 }
 
 /** One transcript read so far; fed incrementally since transcripts only grow. */
@@ -95,11 +131,16 @@ export class MetaScan extends LineScan {
 
   protected line(line: string): void {
     // Most lines are messages; only parse the few kinds this reads.
-    if (!line.includes('"custom-title"') && !line.includes('"ai-title"') && !line.includes('"away_summary"') && this.meta.startedAt !== undefined) return;
+    const wantsPrompt = this.meta.firstPrompt === undefined && line.includes('"user"');
+    if (!wantsPrompt && !line.includes('"custom-title"') && !line.includes('"ai-title"') && !line.includes('"away_summary"') && this.meta.startedAt !== undefined) return;
     const o = parseObject(line);
     if (!o) return;
     const at = typeof o.timestamp === 'string' ? Date.parse(o.timestamp) : NaN;
     if (this.meta.startedAt === undefined && Number.isFinite(at)) this.meta.startedAt = at;
+    if (wantsPrompt) {
+      const prompt = userPrompt(o);
+      if (prompt) this.meta.firstPrompt = truncate(promptLine(prompt), FIRST_PROMPT_MAX);
+    }
     if (o.type === 'custom-title' && typeof o.customTitle === 'string') this.meta.customTitle = o.customTitle.trim() || undefined;
     else if (o.type === 'ai-title' && typeof o.aiTitle === 'string') this.meta.aiTitle = o.aiTitle.trim() || undefined;
     else if (o.type === 'system' && o.subtype === 'away_summary' && typeof o.content === 'string' && o.content.trim()) {
@@ -156,6 +197,7 @@ export async function addSessionInfo(cards: SessionCard[], registry: readonly Re
       const name = claudeTitle(entry, read);
       if (name) card.name = name;
       if (userNamed(entry, read)) card.nameByUser = true;
+      if (read?.firstPrompt) card.firstPrompt = read.firstPrompt;
       if (read?.summary) {
         card.summary = read.summary;
         if (read.summaryAt !== undefined) card.summaryAt = read.summaryAt;

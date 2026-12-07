@@ -87,6 +87,10 @@ async function main(): Promise<void> {
       tmpDir: tmpdir(),
       settleMs: config.pasteSettleMs,
       programStatus: (card) => readCardProgramStatus(programStatusDirIn(config.stateDir), card, processAlive),
+      // Plan files are read only from these directories' plans folders (and the session's own).
+      claudeDirs: [config.claude.configDir, config.claude.ambientConfigDir, ...(config.claude.accounts ?? []).map((a) => a.configDir), join(homedir(), '.claude')].filter(
+        (d): d is string => !!d,
+      ),
     },
     page: PAGE,
     publicHost: () => config.publicHost || tunnelHost,

@@ -1,0 +1,43 @@
+
+
+❯ Use AskUserQuestion with three questions in one call: (1) Toppings, multi-select: cheese, olives,
+  basil — give each option a description of about 120 characters so it wraps; (2) Size: small,
+  large; (3) Crust: thin, thick. Then say done.
+────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☐ Toppings  ☐ Size  ☐ Crust  ✔ Submit  →
+
+Which toppings would you like? (select all that apply)
+
+❯ 1. [ ] Cheese
+         A classic layer of melted mozzarella and cheddar blend, spread evenly across the whole
+         pizza so every slice gets a rich, gooey, savory finish that pairs well with any other
+         topping you choose.
+  2. [ ] Olives
+         Sliced black or green olives add a briny, salty bite that cuts through the richness of the
+         cheese and sauce, and they pair especially well with peppers, onions, and mushrooms on the
+         same pie.
+  3. [ ] Basil
+         Fresh basil leaves go on after baking so they stay bright and fragrant, adding an
+         herbaceous, slightly sweet aroma that complements tomato sauce, mozzarella, and
+         garlic-forward toppings.
+  4. [ ] Type something
+     Next
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  5. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

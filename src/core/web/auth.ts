@@ -71,37 +71,44 @@ const single = (v: string | string[] | undefined) => (typeof v === 'string' ? v 
  * http(s) origin whose host is allowed and either equals Host, or Host is loopback (a proxy that rewrites Host) and
  * Origin is the public host.
  */
-export function mutationCheck(h: Headers, port: number, publicHost: string): { ok: true } | { ok: false; status: 403 | 415; message: string } {
-  const origin = single(h.origin);
-  const host = single(h.host);
-  const denied = { ok: false as const, status: 403 as const, message: 'This request did not come from the DevDesk page.' };
-  if (!origin || !host) return denied;
+/** Whether `origin` (an Origin header) is the page's: the Host it was sent to, or the public host it reached us through. */
+function originMatches(origin: string, host: string | undefined, port: number, publicHost: string): boolean {
+  if (!host) return false;
   let originHost: string;
   try {
     const url = new URL(origin);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return denied;
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
     // An Origin header is scheme://host[:port], nothing more.
-    if (url.origin !== origin.toLowerCase()) return denied;
+    if (url.origin !== origin.toLowerCase()) return false;
     originHost = url.host;
   } catch {
-    return denied;
+    return false;
   }
-  if (!hostAllowed(originHost, port, publicHost) || !hostAllowed(host, port, publicHost)) return denied;
+  if (!hostAllowed(originHost, port, publicHost) || !hostAllowed(host, port, publicHost)) return false;
   const same = normalHost(originHost) === normalHost(host);
   const viaProxy = isLoopbackHost(host, port) && !!publicHost && normalHost(originHost) === normalHost(publicHost);
-  if (!same && !viaProxy) return denied;
+  return same || viaProxy;
+}
+
+export function mutationCheck(h: Headers, port: number, publicHost: string): { ok: true } | { ok: false; status: 403 | 415; message: string } {
+  const origin = single(h.origin);
+  const denied = { ok: false as const, status: 403 as const, message: 'This request did not come from the DevDesk page.' };
+  if (!origin || !originMatches(origin, single(h.host), port, publicHost)) return denied;
   const type = single(h['content-type'])?.split(';')[0].trim().toLowerCase();
   if (type !== 'application/json') return { ok: false, status: 415, message: 'Send JSON (Content-Type: application/json).' };
   return { ok: true };
 }
 
 /**
- * A GET with side effects (the terminal stream resizes the session's window) from another site: a browser says so in
- * Sec-Fetch-Site. Browsers too old to send it pass; the page's own requests are `same-origin`.
+ * A GET stream (the screen, the cards) asked for by another site: a browser says so in Sec-Fetch-Site, or sends an
+ * Origin that is not the page's. A GET with no Origin and no Sec-Fetch-Site (an older browser, a same-origin
+ * navigation) passes; the page's own requests are `same-origin`.
  */
-export function crossSiteRequest(h: Headers): boolean {
+export function crossSiteRequest(h: Headers, port: number, publicHost: string): boolean {
   const site = single(h['sec-fetch-site'])?.toLowerCase();
-  return site === 'cross-site' || site === 'same-site';
+  if (site === 'cross-site' || site === 'same-site') return true;
+  const origin = single(h.origin);
+  return origin !== undefined && !originMatches(origin, single(h.host), port, publicHost);
 }
 
 export const SECURITY_HEADERS: Readonly<Record<string, string>> = Object.freeze({

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { answeredPublicHost, authorize, deniedPage, hostAllowed, mutationCheck, SECURITY_HEADERS } from '../../src/core/web/auth';
+import { answeredPublicHost, authorize, crossSiteRequest, deniedPage, hostAllowed, mutationCheck, SECURITY_HEADERS } from '../../src/core/web/auth';
 
 const header = { auth: 'header' as const, identityHeader: 'x-proxy-user', allowedUsers: ['roni', 'a@b.c'] };
 
@@ -168,5 +168,25 @@ describe('deniedPage', () => {
     expect(deniedPage({ ok: false, reason: 'not-configured' })).toMatch(/devdesk\.web\.identityHeader/);
     expect(deniedPage({ ok: false, reason: 'not-configured' })).toMatch(/devdesk\.web\.allowedUsers/);
     expect(deniedPage({ reason: 'host' })).toMatch(/devdesk\.web\.publicHost/);
+  });
+});
+
+describe('crossSiteRequest (the GET streams)', () => {
+  const host = '127.0.0.1:7691';
+  it('passes the page itself, and a GET with no Origin and no Sec-Fetch-Site', () => {
+    expect(crossSiteRequest({ host }, 7691, '')).toBe(false);
+    expect(crossSiteRequest({ host, origin: 'http://127.0.0.1:7691', 'sec-fetch-site': 'same-origin' }, 7691, '')).toBe(false);
+    expect(crossSiteRequest({ host, origin: 'http://127.0.0.1:7691' }, 7691, '')).toBe(false);
+    // Through the proxy: the Origin is the public host, the Host is loopback.
+    expect(crossSiteRequest({ host, origin: 'https://me.example.com' }, 7691, 'me.example.com')).toBe(false);
+  });
+
+  it('refuses another site, by Sec-Fetch-Site or by an Origin that is not the page’s', () => {
+    expect(crossSiteRequest({ host, 'sec-fetch-site': 'cross-site' }, 7691, '')).toBe(true);
+    expect(crossSiteRequest({ host, 'sec-fetch-site': 'same-site' }, 7691, '')).toBe(true);
+    expect(crossSiteRequest({ host, origin: 'http://evil.example' }, 7691, '')).toBe(true);
+    expect(crossSiteRequest({ host, origin: 'null' }, 7691, '')).toBe(true);
+    expect(crossSiteRequest({ host, origin: 'http://127.0.0.1:9999' }, 7691, '')).toBe(true);
+    expect(crossSiteRequest({ host, origin: 'https://evil.example' }, 7691, 'me.example.com')).toBe(true);
   });
 });
