@@ -27,6 +27,11 @@ export interface WebState {
   tunnelPid?: number;
   /** An https link the tunnel asks you to open before it can come up (Tailscale: turn on HTTPS), while starting. */
   tunnelAction?: string;
+  /**
+   * The daemon answers through the answer hook (devdesk.web.hookAnswers): an answer hook waits for it only when this
+   * is set and the pid runs.
+   */
+  hookAnswers?: true;
 }
 
 /** The daemon's folder in the sessions state directory (`web-v2`: v1's daemon has `web`, see `WEB_ACCESS`). */
@@ -75,6 +80,7 @@ export function parseWebState(text: string): WebState | undefined {
   if (r.tunnelError !== undefined && typeof r.tunnelError !== 'string') return undefined;
   if (r.tunnelPid !== undefined && !isPid(r.tunnelPid)) return undefined;
   if (r.tunnelAction !== undefined && (typeof r.tunnelAction !== 'string' || !r.tunnelAction.startsWith('https://'))) return undefined;
+  if (r.hookAnswers !== undefined && r.hookAnswers !== true) return undefined;
   const state: WebState = {
     version: 1,
     pid: r.pid,
@@ -88,6 +94,7 @@ export function parseWebState(text: string): WebState | undefined {
   if (r.tunnelError !== undefined) state.tunnelError = r.tunnelError;
   if (r.tunnelPid !== undefined) state.tunnelPid = r.tunnelPid;
   if (r.tunnelAction !== undefined) state.tunnelAction = r.tunnelAction;
+  if (r.hookAnswers === true) state.hookAnswers = true;
   return state;
 }
 

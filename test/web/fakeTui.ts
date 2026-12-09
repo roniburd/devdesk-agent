@@ -4,7 +4,8 @@ import type { SheetQuestion } from '../../src/core/web/types';
 
 /**
  * Claude Code's dialogs as a test plays them: the screens it draws (as in test/web/fixtures/screens) and what its keys
- * do, as checked against Claude Code 2.1.330 (see core/web/answer.ts). `keys` records every key and paste.
+ * do, as checked against Claude Code 2.1.330, and AskUserQuestion's 2.1.339 layout as checked in 2.1.340 (see
+ * core/web/answer.ts). `keys` records every key and paste.
  */
 
 const RULE = '─'.repeat(100);
@@ -18,15 +19,20 @@ export interface FakeTui extends AnswerIo {
   freeze(): void;
 }
 
-/** AskUserQuestion with `qs`: question tabs, then the review. */
-export function fakeQuestions(qs: readonly SheetQuestion[]): FakeTui {
+/**
+ * AskUserQuestion with `qs`: question tabs, then the review. `layout` `2.1.340`: the `Ask  Size   Submit` tab bar (the tab
+ * shown in reverse video), `Type something else`, no "Chat about this", the Next/Submit row last, and one question
+ * alone (multi-select too) sent at once.
+ */
+export function fakeQuestions(qs: readonly SheetQuestion[], o: { layout?: '2.1.330' | '2.1.340' } = {}): FakeTui {
+  const v340 = o.layout === '2.1.340';
   let tab = 0;
   const cursor = qs.map(() => 0);
   const picks = qs.map(() => new Set<number>());
   const texts = qs.map(() => '');
   const chosen = qs.map((): number | undefined => undefined);
   let reviewCursor = 0;
-  const alone = qs.length === 1 && !qs[0].multiSelect;
+  const alone = qs.length === 1 && (v340 || !qs[0].multiSelect);
   /** On to the next tab; after a question alone, its answer goes at once (no review). */
   const next = () => {
     tab++;
@@ -39,6 +45,7 @@ export function fakeQuestions(qs: readonly SheetQuestion[]): FakeTui {
     freeze: () => (frozen = true),
     screen() {
       if (tui.result) return `${RULE}\n❯ \n${RULE}\n  ? for shortcuts`;
+      if (v340) return screen340();
       const tabsText = qs.map((q, i) => `${picks[i].size || chosen[i] !== undefined || texts[i] ? '☒' : '☐'} ${q.header}`).join('  ');
       // One single-choice question: its tab alone, no arrows, no Submit tab.
       const bar = alone ? ` ${tabsText}` : `←  ${tabsText}  ✔ Submit  →`;
@@ -84,6 +91,8 @@ export function fakeQuestions(qs: readonly SheetQuestion[]): FakeTui {
       const onText = cursor[tab] === n;
       if (/^\d$/.test(k)) {
         if (onText) return void (texts[tab] += k);
+        // No row for Chat about this.
+        if (v340 && Number(k) - 1 > n) return;
         if (q.multiSelect && cursor[tab] >= n + 1) return; // the Submit/Next row and Chat about this take no digits
         if (!q.multiSelect && cursor[tab] === n + 1) return;
         const d = Number(k) - 1;
@@ -98,7 +107,7 @@ export function fakeQuestions(qs: readonly SheetQuestion[]): FakeTui {
         return;
       }
       // The cursor goes down to "Chat about this" too.
-      const last = q.multiSelect ? n + 2 : n + 1;
+      const last = (q.multiSelect ? n + 2 : n + 1) - (v340 ? 1 : 0);
       if (k === 'Down') cursor[tab] = Math.min(last, cursor[tab] + 1);
       else if (k === 'Up') cursor[tab] = Math.max(0, cursor[tab] - 1);
       else if (k === 'Left' && !onText) tab = Math.max(0, tab - 1);
@@ -123,6 +132,32 @@ export function fakeQuestions(qs: readonly SheetQuestion[]): FakeTui {
     },
     async sleep() {},
   };
+  /** The 2.1.340 screen (test/web/fixtures/screens/ask340-*.txt). */
+  function screen340(): string {
+    const answered = (i: number) => picks[i].size > 0 || chosen[i] !== undefined || !!texts[i];
+    const tabs = [...qs.map((q, i) => `${q.header}${answered(i) ? ' ✔' : ''}`), 'Submit'];
+    const bar = alone ? `  Ask · ${qs[0].header}` : `  Ask ${tabs.map((t, i) => (i === tab ? `\u001b[1;7m ${t} \u001b[0m` : ` ${t} `)).join(' ')}`;
+    const out = ['❯ the prompt', RULE, bar, ''];
+    if (tab === qs.length) {
+      const w = Math.max(...qs.map((q) => q.header.length)) + 3;
+      qs.forEach((q, i) => out.push(`  ${`${q.header}:`.padEnd(w)}${answerOf(i) || 'Not answered'}`));
+      out.push('', `  ${reviewCursor === 0 ? '❯' : ' '} 1. Submit answers`, `  ${reviewCursor === 1 ? '❯' : ' '} 2. Cancel`, '', '  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel');
+      return out.join('\n');
+    }
+    const q = qs[tab];
+    const n = q.options.length;
+    out.push(`  ${q.question}`);
+    const mark = (k: number) => (cursor[tab] === k ? '❯' : ' ');
+    q.options.forEach((opt, k) => {
+      out.push(`  ${mark(k)} ${k + 1}. ${q.multiSelect ? `[${picks[tab].has(k) ? '✔' : ' '}] ` : ''}${opt.label}`);
+      if (opt.description) out.push(`${q.multiSelect ? '           ' : '       '}${opt.description}`);
+    });
+    const ownLines = (texts[tab] || 'Type something else').split('\n');
+    out.push(`  ${mark(n)} ${n + 1}. ${q.multiSelect ? `[${texts[tab] || picks[tab].has(n) ? '✔' : ' '}] ` : ''}${ownLines[0]}`, ...ownLines.slice(1).map((l) => `       ${l}`));
+    if (q.multiSelect) out.push(`  ${cursor[tab] === n + 1 ? '❯' : ' '}    ${alone ? 'Submit' : 'Next'}`);
+    out.push('', '  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel');
+    return out.join('\n');
+  }
   function answerOf(i: number): string {
     const q = qs[i];
     if (!q.multiSelect) return chosen[i] !== undefined ? q.options[chosen[i]!].label : texts[i];

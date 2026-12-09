@@ -62,7 +62,9 @@ interface Call {
   url: string;
   headers: Record<string, string>;
   credentials?: string;
+  /** The body without the ids every answer, key and reply carries (`ids`). */
   body: unknown;
+  ids?: { clientId?: unknown; msgId?: unknown };
 }
 
 let dom: JSDOM | undefined;
@@ -138,8 +140,11 @@ async function page(
   win.EventSource = FakeEventSource as unknown as typeof EventSource;
   win.fetch = (async (url: string, init: RequestInit = {}) => {
     const method = init.method ?? 'GET';
-    const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
-    calls.push({ method, url, headers: { ...(init.headers as Record<string, string>) }, credentials: init.credentials, body });
+    const sent = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
+    const { clientId, msgId, ...rest } = sent && typeof sent === 'object' && !Array.isArray(sent) ? sent : ({} as Record<string, unknown>);
+    const named = clientId !== undefined || msgId !== undefined;
+    const body = named ? rest : sent;
+    calls.push({ method, url, headers: { ...(init.headers as Record<string, string>) }, credentials: init.credentials, body, ...(named ? { ids: { clientId, msgId } } : {}) });
     const delay = o.delay?.(method, url) ?? 0;
     if (delay) await new Promise((r) => setTimeout(r, delay));
     const a = handler(method, url, body) ?? { status: 404, body: { error: 'Not found.', code: 'not-found' } };
@@ -1574,6 +1579,44 @@ describe('the reply box as a chat composer', () => {
     expect(posts(p, 'send')).toEqual([{ text: 'also check the docs' }, { text: 'also check the docs' }]);
   });
 
+  it('clears a queued reply when its msgId shows on a turn, keeping it while the daemon lists it, whatever the text count says', async () => {
+    const working = card({ state: 'working', look: 'working', label: 'WORKING', tone: 'blue', spin: true, group: 'working' });
+    const prompt = { empty: true, dialog: false, working: true, inMode: false, exited: false };
+    let d = detail(working, { prompt, pendingSends: [] });
+    const p = await page(serve(() => d, () => ({ status: 200, body: { ok: true, queued: true } })), '#/s/s1', { holdTimers: true });
+    typeReply(p, 'again');
+    (p.$('.reply button.send') as HTMLButtonElement).click();
+    await p.settle();
+    const sent = p.calls.find((c) => c.method === 'POST' && c.url.endsWith('/send'))!;
+    const msgId = sent.ids!.msgId as string;
+    expect(msgId).toMatch(/^[a-z0-9]{8,64}$/);
+    // The same text typed in the terminal shows first: by count it would go, but the daemon still lists this one.
+    d = { ...d, turns: [...d.turns, { kind: 'user', text: 'again', at: 5 }], pendingSends: [{ msgId, clientId: sent.ids!.clientId as string, text: 'again', at: 4 }] };
+    p.timers!.fire();
+    await p.settle();
+    expect(p.visible(p.$('.turn-pending'))).toBe(true);
+    expect(p.$('.turn-pending')!.dataset.confirmed).toBe('true');
+    d = { ...d, turns: [...d.turns, { kind: 'user', text: 'again', at: 9, msgId }], pendingSends: [] };
+    p.timers!.fire();
+    await p.settle();
+    expect(p.$('.turn-pending')).toBeNull();
+  });
+
+  it('matches a queued reply by its text when the detail has no pendingSends (an older daemon)', async () => {
+    const working = card({ state: 'working', look: 'working', label: 'WORKING', tone: 'blue', spin: true, group: 'working' });
+    let d = detail(working, { prompt: { empty: true, dialog: false, working: true, inMode: false, exited: false } });
+    const p = await page(serve(() => d, () => ({ status: 200, body: { ok: true, queued: true } })), '#/s/s1', { holdTimers: true });
+    typeReply(p, 'again');
+    (p.$('.reply button.send') as HTMLButtonElement).click();
+    await p.settle();
+    expect(p.visible(p.$('.turn-pending'))).toBe(true);
+    expect(p.$('.turn-pending')!.dataset.confirmed).toBeUndefined();
+    d = { ...d, turns: [...d.turns, { kind: 'user', text: 'again' }] };
+    p.timers!.fire();
+    await p.settle();
+    expect(p.$('.turn-pending')).toBeNull();
+  });
+
   it('queues dialog keys in the order tapped instead of dropping them while one is under way', async () => {
     const p = await page(serve(() => detail(card({ state: 'waiting' }), { prompt: DIALOG })), '#/s/s1', { delay: (m) => (m === 'POST' ? 25 : 0) });
     await swapGrace();
@@ -1943,6 +1986,12 @@ describe('answer sheet', () => {
     ]);
   });
 
+  it('offers no "Chat about it" for questions whose screen has none (Claude Code 2.1.339 and later)', async () => {
+    const p = await sheetPage({ ...QUESTION, noChat: true } as AnswerSheet);
+    expect(p.visible(p.$('.sheet-chat'))).toBe(false);
+    expect(p.visible(p.$('.sheet-skip'))).toBe(true);
+  });
+
   it('shows a plan as Markdown in the content area, its choices in the sheet, and the field for what to change', async () => {
     const p = await sheetPage(PLAN);
     expect(p.visible(p.$('.panel.plan'))).toBe(true);
@@ -2118,7 +2167,8 @@ describe('answer sheet', () => {
       tap(row);
       tap(row);
       await p.settle();
-      expect(p.posts().map((c) => c.body)).toEqual([{ kind: 'dialog', sheet: 'd:toolu_3', choice: 1, label: 'Yes, and switch to auto mode' }]);
+      // The second tap says it is one, so the daemon knows the choice was confirmed.
+      expect(p.posts().map((c) => c.body)).toEqual([{ kind: 'dialog', sheet: 'd:toolu_3', choice: 1, label: 'Yes, and switch to auto mode', confirmed: true }]);
     });
     it('forgets the first tap after 3 s, and a tap on another row sends that one', async () => {
       const p = await sheetPage(RISKY);
@@ -2153,6 +2203,46 @@ describe('answer sheet', () => {
   it('calls Esc on a plan what it does: Reject plan', async () => {
     const p = await sheetPage(PLAN);
     expect(p.$('.sheet-skip')!.textContent).toBe('Reject plan');
+  });
+
+  it('says when another device or the terminal answered first, hides the sheet and stays on its tab', async () => {
+    const p = await sheetPage(BASH, () => ({ status: 409, body: { error: 'Already answered on another device.', code: 'answered', answered: { by: 'web', at: 1 } } }));
+    expect(p.$('.tab[aria-selected="true"]')!.textContent).toBe('Transcript');
+    rowOf(p, 'Yes').click();
+    await p.settle();
+    expect(p.$('.dock-notice')!.textContent).toContain('Already answered on another device.');
+    expect(p.$('.dock-notice')!.classList.contains('error')).toBe(false);
+    expect(p.visible(p.$('.sheet'))).toBe(false);
+    // The dialog still shows a moment longer: not a reason to bring up the Screen tab, nor the same sheet again.
+    expect(p.$('.tab[aria-selected="true"]')!.textContent).toBe('Transcript');
+    await new Promise((r) => setTimeout(r, 2300));
+    await p.settle();
+    expect(p.visible(p.$('.sheet'))).toBe(false);
+    expect(p.$('.tab[aria-selected="true"]')!.textContent).toBe('Transcript');
+    // Another dialog: its sheet shows.
+    p.set(detail(card({ state: 'waiting' }), { prompt: DIALOG, sheet: { ...BASH, key: 'd:toolu_4' } }));
+    await new Promise((r) => setTimeout(r, 2300));
+    await p.settle();
+    expect(p.visible(p.$('.sheet'))).toBe(true);
+  });
+
+  it("names its tab and each request: the tab's id stays, each answer gets its own", async () => {
+    const p = await sheetPage(BASH);
+    rowOf(p, 'No').click();
+    await p.settle();
+    const [first] = p.posts();
+    expect(first.ids?.clientId).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+    expect(first.ids?.msgId).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+    expect(p.win.sessionStorage.getItem('devdesk.clientId')).toBe(first.ids?.clientId);
+    p.set(detail(card({ state: 'waiting' }), { prompt: DIALOG, sheet: { ...BASH, key: 'd:toolu_5' } }));
+    await new Promise((r) => setTimeout(r, 2300));
+    await p.settle();
+    await swapGrace();
+    rowOf(p, 'No').click();
+    await p.settle();
+    const second = p.posts()[1];
+    expect(second.ids?.clientId).toBe(first.ids?.clientId);
+    expect(second.ids?.msgId).not.toBe(first.ids?.msgId);
   });
 
   it('brings the sheet back after a refused answer once the screen shows another dialog', async () => {
@@ -2551,5 +2641,116 @@ describe('polish: following a new session, starting up, the header, tool rows, t
     expect(p.$('.tab-bar .screen-zoom')).not.toBeNull();
     expect(p.$('.panels .screen-zoom')).toBeNull();
     expect(p.visible(p.$('.tab-bar .screen-zoom'))).toBe(true);
+  });
+});
+
+describe('the detail stream', () => {
+  const ok = { status: 200, body: { ok: true } };
+  type Page = Awaited<ReturnType<typeof page>>;
+  const serve = (d: () => SessionDetail): Handler => (m, url) => {
+    if (m === 'GET' && url === 'api/sessions/s1') return { status: 200, body: d() };
+    if (m === 'POST') return ok;
+    return undefined;
+  };
+  const streamsOf = (p: Page) => p.streams.filter((x) => x.url.startsWith('api/sessions/s1/events'));
+  const gets = (p: Page) => p.calls.filter((c) => c.method === 'GET' && c.url === 'api/sessions/s1').length;
+  const said = (text: string): SessionDetail => detail(card(), { turns: [{ kind: 'assistant', id: `a-${text}`, text }] });
+
+  it('shows what the stream sends, does not poll while it is live, and reads no detail after an action', async () => {
+    const p = await page(serve(() => said('From a load.')), '#/s/s1', { holdTimers: true });
+    const [es] = streamsOf(p);
+    expect(es.url).toBe('api/sessions/s1/events');
+    expect(p.doc.body.textContent).toContain('From a load.');
+    es.emit('open');
+    es.emit('detail', said('From the stream.'));
+    await p.settle();
+    expect(p.doc.body.textContent).toContain('From the stream.');
+    const before = gets(p);
+    p.timers!.fire();
+    await p.settle();
+    p.timers!.fire();
+    await p.settle();
+    expect(gets(p)).toBe(before);
+    const text = p.$('textarea.reply-text') as HTMLTextAreaElement;
+    text.value = 'hello';
+    text.dispatchEvent(new p.win.Event('input', { bubbles: true }));
+    (p.$('.reply button.send') as HTMLButtonElement).click();
+    await p.settle();
+    expect(p.calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    expect(gets(p)).toBe(before);
+  });
+
+  it('falls back to polling after 3 errors and opens the stream again later', async () => {
+    const p = await page(serve(() => said('x')), '#/s/s1', { holdTimers: true });
+    const [es] = streamsOf(p);
+    es.emit('open');
+    await p.settle();
+    const before = gets(p);
+    // The first error: the browser reconnects, and the page reads the detail meanwhile.
+    es.emit('error');
+    await p.settle();
+    expect(gets(p)).toBe(before + 1);
+    es.emit('error');
+    es.emit('error');
+    await p.settle();
+    expect(es.readyState).toBe(2);
+    expect(streamsOf(p)).toHaveLength(1);
+    const polled = gets(p);
+    p.timers!.fire();
+    await p.settle();
+    expect(gets(p)).toBeGreaterThan(polled);
+    expect(streamsOf(p)).toHaveLength(2);
+  });
+
+  it('polls on end busy and tries the stream again; end ended ends the session', async () => {
+    const p = await page(serve(() => said('x')), '#/s/s1', { holdTimers: true });
+    const [es] = streamsOf(p);
+    es.emit('open');
+    await p.settle();
+    const before = gets(p);
+    es.emit('end', { code: 'busy' });
+    await p.settle();
+    expect(es.readyState).toBe(2);
+    expect(gets(p)).toBe(before + 1);
+    p.timers!.fire();
+    await p.settle();
+    const [, again] = streamsOf(p);
+    expect(again).toBeDefined();
+    again.emit('end', { code: 'ended' });
+    await p.settle();
+    expect(p.visible(p.$('.ended'))).toBe(true);
+    expect(p.$('.ended')!.textContent).toContain('Session ended');
+  });
+
+  it('opens an idle stream again with the last event id for a reader who touched the page; polls for one who did not', async () => {
+    const p = await page(serve(() => said('x')), '#/s/s1', { holdTimers: true });
+    const [es] = streamsOf(p);
+    es.emit('open');
+    for (const fn of es.listeners.get('detail') ?? []) fn({ data: JSON.stringify(said('y')), lastEventId: 'b0.1.4' } as { data: string });
+    await p.settle();
+    es.emit('end', { code: 'idle' });
+    await p.settle();
+    // Opened a moment ago: that counts as touched.
+    expect(streamsOf(p).map((x) => x.url)).toEqual(['api/sessions/s1/events', 'api/sessions/s1/events?last=b0.1.4']);
+    const win = p.win as unknown as { Date: DateConstructor };
+    const now = win.Date.now;
+    try {
+      win.Date.now = () => now() + 11 * 60_000;
+      const before = gets(p);
+      streamsOf(p)[1].emit('end', { code: 'idle' });
+      await p.settle();
+      expect(streamsOf(p)).toHaveLength(2);
+      // A reader who only watches still sees what comes: the page polls until the next touch.
+      expect(gets(p)).toBe(before + 1);
+      p.timers!.fire();
+      await p.settle();
+      expect(gets(p)).toBe(before + 2);
+      expect(streamsOf(p)).toHaveLength(2);
+      p.doc.body.dispatchEvent(new p.win.Event('pointerdown', { bubbles: true }));
+      await p.settle();
+      expect(streamsOf(p)).toHaveLength(3);
+    } finally {
+      win.Date.now = now;
+    }
   });
 });

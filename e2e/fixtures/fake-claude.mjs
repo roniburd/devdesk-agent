@@ -12,7 +12,8 @@
 // - otherwise (interactive, as tmux runs it): draws Claude's prompt box (a rule, `❯`, a no-break space and what is typed, a rule, the cursor parked at the caret) so
 //   `claudePromptIsEmpty` reads it, shows the first prompt (the argument after `--`, or the last one) and each submitted line, and logs each
 //   line as { event: 'line', text, pasted, pid } (`pasted`: some of it came in a bracketed paste, which it turns on
-//   as Claude does; a line break in a paste stays in the line). `--prefill <draft>` starts with the draft typed at the
+//   as Claude does; a line break in a paste stays in the line, and a paste over 1000 characters is drawn collapsed, as
+//   `[Pasted text #1 +N lines]`, so the prompt box stays on screen as in Claude Code). `--prefill <draft>` starts with the draft typed at the
 //   prompt, not submitted. Ctrl+C exits. Like Claude Code 2.1.295+, it probes for the Program Status
 //   Protocol (`ESC]7501;?`); once answered (DevDesk's relay, devdesk.sessions.programStatus), it reports `idle`, or
 //   `working` when the first prompt holds `e2e-status-working`, `blocked` on a permission ("approve Bash: e2e-merge")
@@ -22,12 +23,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
+/** How many characters a paste may have before the prompt box shows it collapsed (`[Pasted text #1 +N lines]`). */
+const LONG_PASTE = 1000;
+
 /** What Claude's composer has after `❯`: a no-break space (`claudePromptIsEmpty` looks for it). */
 const COMPOSER_SPACE = '\u00a0';
 const LOG = process.env.DEVDESK_FAKE_CLAUDE_LOG || join(tmpdir(), 'devdesk-fake-claude.jsonl');
 const argv = process.argv.slice(2);
 if (argv.includes('--version')) {
-  process.stdout.write('2.1.316 (Claude Code)\n');
+  process.stdout.write('2.1.339 (Claude Code)\n');
   process.exit(0);
 }
 const log = (entry) => appendFileSync(LOG, `${JSON.stringify({ ...entry, pid: process.pid, time: Date.now() })}\n`);
@@ -91,6 +95,9 @@ function interactive() {
   // Inside a bracketed paste (asked for below, as Claude does), and whether the line being typed got one.
   let pasting = false;
   let pasted = false;
+  // Where the last paste starts and ends in `typed`: a long one is drawn collapsed, as Claude Code draws it.
+  let pasteFrom = -1;
+  let pasteTo = -1;
   const rule = `\x1b[38;5;244m${'─'.repeat(40)}\x1b[39m`;
   const draw = () => {
     process.stdout.write(`\x1b[2J\x1b[H fake Claude (pid ${process.pid})\r\n`);
@@ -98,8 +105,10 @@ function interactive() {
     // Like Claude Code 2.1.319: `❯` and a no-break space, the cursor drawn as an inverted cell, and the terminal's own
     // cursor (hidden) parked at the caret: moved back up there once the box is drawn (relative moves, so a screen that
     // scrolled while drawing does not matter), after `❯ ` and what is typed on its last line.
-    const caret = 2 + [...(typed.split('\n').at(-1) ?? '')].length;
-    process.stdout.write(`${rule}\r\n❯${COMPOSER_SPACE}${typed}\x1b[7m \x1b[0m\r\n${rule}\r\n\x1b[2A\r\x1b[${caret}C`);
+    const long = pasteFrom >= 0 && pasteTo - pasteFrom > LONG_PASTE;
+    const shown = long ? `${typed.slice(0, pasteFrom)}[Pasted text #1 +${typed.slice(pasteFrom, pasteTo).split('\n').length} lines]${typed.slice(pasteTo)}` : typed;
+    const caret = 2 + [...(shown.split('\n').at(-1) ?? '')].length;
+    process.stdout.write(`${rule}\r\n❯${COMPOSER_SPACE}${shown}\x1b[7m \x1b[0m\r\n${rule}\r\n\x1b[2A\r\x1b[${caret}C`);
   };
   let statusOn = false;
   const report = (body) => statusOn && process.stdout.write(`\x1b]7501;${body}:app=claude-code\x1b\\`);
@@ -122,8 +131,13 @@ function interactive() {
       if (ch === '\x1b') {
         // An escape sequence (arrow keys): skipped; bracketed paste's start and end markers, as Claude reads them.
         const m = /^\x1b(\[[0-9;?]*[A-Za-z~]|.)?/.exec(chunk.slice(i));
-        if (m?.[0] === '\x1b[200~') pasting = pasted = true;
-        else if (m?.[0] === '\x1b[201~') pasting = false;
+        if (m?.[0] === '\x1b[200~') {
+          pasting = pasted = true;
+          pasteFrom = typed.length;
+        } else if (m?.[0] === '\x1b[201~') {
+          pasting = false;
+          pasteTo = typed.length;
+        }
         i += (m?.[0].length ?? 1) - 1;
       } else if (pasting && (ch === '\r' || ch === '\n')) typed += '\n';
       else if (ch === '\r' || ch === '\n') {
@@ -135,6 +149,7 @@ function interactive() {
         }
         typed = '';
         pasted = false;
+        pasteFrom = pasteTo = -1;
       } else if (ch === '\x7f' || ch === '\b') typed = typed.slice(0, -1);
       else if (ch >= ' ') typed += ch;
     }

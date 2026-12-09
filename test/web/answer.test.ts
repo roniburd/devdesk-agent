@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { driveAnswer } from '../../src/core/web/answer';
-import type { PendingTool } from '../../src/core/web/answerSheet';
+import { answerSheet, type PendingTool } from '../../src/core/web/answerSheet';
+import { parseDialog } from '../../src/core/web/dialogScreen';
 import type { SheetQuestion } from '../../src/core/web/types';
 import { fakeList, fakeQuestions } from './fakeTui';
 
@@ -74,6 +75,22 @@ describe('driveAnswer: questions', () => {
     expect(await driveAnswer({ kind: 'chat', tool: 'toolu_1', sheet: 'k' }, [ASK], tui, fast)).toEqual({ ok: true });
     expect(tui.keys).toEqual(['5']);
     expect(tui.result).toEqual({ chat: true });
+  });
+
+  it('takes only the row under the text row for "Chat about this", not an option of the question that starts with "Chat about"', async () => {
+    const qs: SheetQuestion[] = [{ question: 'How should we go on?', header: 'Next', multiSelect: false, options: [{ label: 'Chat about the design' }, { label: 'Start coding' }] }];
+    const tool = { ...ASK, input: { questions: qs } };
+    const d = parseDialog(fakeQuestions(qs).screen())!;
+    expect(d.options.map((o) => o.label)).toEqual(['Chat about the design', 'Start coding', 'Type something.', 'Chat about this']);
+    expect(answerSheet([tool], d)).toMatchObject({ kind: 'question', tool: 'toolu_1' });
+    expect(answerSheet([tool], d)).not.toHaveProperty('noChat');
+    const chat = fakeQuestions(qs);
+    expect(await driveAnswer({ kind: 'chat', tool: 'toolu_1', sheet: 'k' }, [tool], chat, fast)).toEqual({ ok: true });
+    expect(chat.keys).toEqual(['4']);
+    expect(chat.result).toEqual({ chat: true });
+    const pick = fakeQuestions(qs);
+    expect(await driveAnswer({ kind: 'question', tool: 'toolu_1', answers: [{ choices: [0] }], sheet: 'k' }, [tool], pick, fast)).toEqual({ ok: true });
+    expect(pick.result).toEqual({ answers: ['Chat about the design'] });
   });
 
   it('stops with 409 text saying what the screen shows when a key does not do what it should', async () => {
@@ -213,5 +230,98 @@ describe('driveAnswer: a 2.1.337 plan approval ("Would you like to proceed?")', 
     const tui = fakeList(['Would you like to proceed?'], rows, { textRow: 2 });
     expect(await driveAnswer({ kind: 'plan', tool: 'toolu_2', choice: 1, label: 'Yes, manually approve edits', sheet: 'k' }, [PLAN], tui, fast)).toEqual({ ok: true });
     expect(tui.result).toEqual({ picked: 1 });
+  });
+});
+
+describe("driveAnswer: AskUserQuestion's 2.1.339 layout (keys checked in Claude Code 2.1.340)", () => {
+  const v340 = { layout: '2.1.340' as const };
+  it('picks with digits, toggles checkboxes, goes ↓ past Type something else to Next, and submits on the review', async () => {
+    const tui = fakeQuestions(QS, v340);
+    expect(tui.screen()).toMatch(/Ask .*Language.*Toppings.*Submit/);
+    const r = await driveAnswer({ kind: 'question', tool: 'toolu_1', answers: [{ choices: [1] }, { choices: [1, 3] }], sheet: 'k' }, [ASK], tui, fast);
+    expect(r).toEqual({ ok: true });
+    expect(tui.result).toEqual({ answers: ['Spanish', 'Olives, Mushrooms'] });
+    expect(tui.keys).toEqual(['2', '2', '4', 'Down', 'Down', 'Down', 'Down', 'Down', 'Enter', '1']);
+  });
+
+  it('types your own answer into "Type something else": its digit (single choice) or ↓ to it (multi-select)', async () => {
+    const tui = fakeQuestions(QS, v340);
+    const r = await driveAnswer({ kind: 'question', tool: 'toolu_1', answers: [{ choices: [], text: 'Klingon' }, { choices: [0], text: 'anchovies' }], sheet: 'k' }, [ASK], tui, fast);
+    expect(r).toEqual({ ok: true });
+    expect(tui.result).toEqual({ answers: ['Klingon', 'Cheese, anchovies'] });
+    expect(tui.keys).toEqual(['4', 'paste:Klingon', 'Enter', '1', 'Down', 'Down', 'Down', 'Down', 'paste:anchovies', 'Down', 'Enter', '1']);
+  });
+
+  it('starts from the first question when the user went on in the terminal, from the review too', async () => {
+    const tui = fakeQuestions(QS, v340);
+    await tui.key('1');
+    await tui.key('1');
+    for (let i = 0; i < 5; i++) await tui.key('Down');
+    await tui.key('Enter'); // the review
+    expect(tui.screen()).toMatch(/1\. Submit answers/);
+    tui.keys.length = 0;
+    const r = await driveAnswer({ kind: 'question', tool: 'toolu_1', answers: [{ choices: [2] }, { choices: [2] }], sheet: 'k' }, [ASK], tui, fast);
+    expect(r).toEqual({ ok: true });
+    // ← to Toppings, the cursor off its Next row, ← to Language.
+    expect(tui.keys.slice(0, 4)).toEqual(['Left', 'Up', 'Up', 'Left']);
+    // Cheese stays ticked from the terminal unless the answer leaves it out: it does, so 1 clears it.
+    expect(tui.result).toEqual({ answers: ['French', 'Basil'] });
+  });
+
+  it('answers a question alone, a multi-select one too, which its Submit row sends at once (no review)', async () => {
+    const one = [{ ...QS[1], header: 'Colors' }];
+    const tool = { ...ASK, input: { questions: one } };
+    const tui = fakeQuestions(one, v340);
+    expect(tui.screen()).toContain('Ask · Colors');
+    expect(await driveAnswer({ kind: 'question', tool: 'toolu_1', answers: [{ choices: [2] }], sheet: 'k' }, [tool], tui, fast)).toEqual({ ok: true });
+    expect(tui.keys).toEqual(['3', 'Down', 'Down', 'Down', 'Down', 'Down', 'Enter']);
+    expect(tui.result).toEqual({ answers: ['Basil'] });
+    const pet = [{ ...QS[0], header: 'Pet' }];
+    const typed = fakeQuestions(pet, v340);
+    expect(await driveAnswer({ kind: 'question', tool: 'toolu_1', answers: [{ choices: [], text: 'a parrot' }], sheet: 'k' }, [{ ...ASK, input: { questions: pet } }], typed, fast)).toEqual({ ok: true });
+    expect(typed.keys).toEqual(['4', 'paste:a parrot', 'Enter']);
+  });
+
+  it('leaves typed text on a single-choice question among several tabs before pressing ← to the first one', async () => {
+    const three: SheetQuestion[] = [
+      { question: 'What crust would you like?', header: 'Crust', multiSelect: false, options: [{ label: 'Thin' }, { label: 'Thick' }] },
+      { question: 'Which sauce would you like?', header: 'Sauce', multiSelect: false, options: [{ label: 'Tomato' }, { label: 'Pesto' }] },
+      { question: 'Any extras?', header: 'Extras', multiSelect: true, options: [{ label: 'Garlic' }, { label: 'Chili' }] },
+    ];
+    const tool = { ...ASK, input: { questions: three } };
+    const tui = fakeQuestions(three, v340);
+    await tui.key('1'); // Thin, on to Sauce
+    await tui.key('3'); // the cursor on Sauce's text row
+    await tui.paste('stuffed');
+    expect(tui.screen()).toMatch(/❯ 3\. stuffed/);
+    tui.keys.length = 0;
+    const r = await driveAnswer({ kind: 'question', tool: 'toolu_1', answers: [{ choices: [1] }, { choices: [0] }, { choices: [1] }], sheet: 'k' }, [tool], tui, fast);
+    expect(r).toEqual({ ok: true });
+    // ← on the text row would move the text cursor, not the tab: ↑ off it first.
+    expect(tui.keys.slice(0, 2)).toEqual(['Up', 'Left']);
+    expect(tui.result).toEqual({ answers: ['Thick', 'Tomato', 'Chili'] });
+  });
+
+  it('refuses "Chat about this" on the review at once, without waiting for a question', async () => {
+    const tui = fakeQuestions(QS, v340);
+    await tui.key('1');
+    await tui.key('1');
+    for (let i = 0; i < 5; i++) await tui.key('Down');
+    await tui.key('Enter'); // the review
+    expect(parseDialog(tui.screen())!.review).toBe(true);
+    tui.keys.length = 0;
+    const started = Date.now();
+    expect(await driveAnswer({ kind: 'chat', tool: 'toolu_1', sheet: 'k' }, [ASK], tui, { timeoutMs: 2000, pollMs: 1 })).toEqual({
+      ok: false,
+      error: 'This Claude Code offers no "Chat about this", so nothing was sent.',
+    });
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(tui.keys).toEqual([]);
+  });
+
+  it('refuses "Chat about this", which this layout does not offer, and presses nothing', async () => {
+    const tui = fakeQuestions(QS, v340);
+    expect(await driveAnswer({ kind: 'chat', tool: 'toolu_1', sheet: 'k' }, [ASK], tui, fast)).toEqual({ ok: false, error: 'This Claude Code offers no "Chat about this", so nothing was sent.' });
+    expect(tui.keys).toEqual([]);
   });
 });

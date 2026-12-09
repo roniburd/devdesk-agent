@@ -1,4 +1,6 @@
 import { typedCommand } from '../../core/builtins';
+import { PaneBusy } from '../../core/answerFiles';
+import { DialogOpenedError } from '../../core/paneScreen';
 import type { SessionCard } from '../../core/sessions';
 import { claudeGone, missingArgument, NEW_SESSION, type PromptScreen, sendBlocker, sessionTitle } from '../../core/sessionSend';
 import { truncate } from '../../core/sessionsView';
@@ -28,7 +30,9 @@ const openSessionAction = (ctx: SubmitContext, card: SessionCard): NoticeAction 
 /**
  * Types the submitted command into `card` when Claude waits at an empty prompt there, not in a turn (C and D):
  * `ended` says the session is gone (stopped, or its pane or tmux server no longer there), `blocked` why it was not
- * sent, `error` that tmux failed; none when it was sent.
+ * sent (also when a question or dialog opened while it was typed: then it stays typed, without Enter; and when web
+ * access is answering in the pane: then nothing is typed), `error` that
+ * tmux failed; none when it was sent.
  */
 export async function typeIfIdle(ctx: SubmitContext, card: SessionCard): Promise<{ ended?: string; blocked?: string; error?: string }> {
   const { sessions } = ctx.composer;
@@ -49,6 +53,8 @@ export async function typeIfIdle(ctx: SubmitContext, card: SessionCard): Promise
   try {
     await sessions.typeInto(card, ctx.text);
   } catch (err) {
+    // A dialog opened as it was typed, or web access is answering there: Try again is safe in both.
+    if (err instanceof DialogOpenedError || err instanceof PaneBusy) return { blocked: err.message };
     if (tmuxTargetGone((err as Error).message)) return ended;
     return { error: `Cannot type into "${title}": ${(err as Error).message}` };
   }

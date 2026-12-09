@@ -1,0 +1,12 @@
+────────────────────────────────────────────────────────────
+  Ask  Breakfast ✔   Lunchtime ✔   Dinnertime ✔   Dessert
+   Submit
+
+  Which dessert option do you prefer?
+  ❯ 1. A
+       Option A.
+    2. B
+       Option B.
+    3. Type something else
+
+  ←/→ to switch · Enter to select · Esc to cancel

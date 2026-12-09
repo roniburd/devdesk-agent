@@ -3,7 +3,7 @@
   "displayName": "DevDesk for Claude Code",
   "description": "Claude Code sessions in tmux that keep running when VS Code closes, a Claude Board, and worktree diffs for git repositories, locally or over Remote-SSH.",
   "icon": "images/icon.png",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "publisher": "roniburd",
   "license": "MIT",
   "engines": {
@@ -2551,19 +2551,25 @@
             "markdownDescription": "How often, in milliseconds, the web page's session list is refreshed while it is open. 500 to 60000.",
             "order": 9
           },
+          "devdesk.web.hookAnswers": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "Answer permission prompts, Claude's questions and plan approvals from the web page through a Claude Code hook (Claude Code 2.1.339 or later) instead of typing keys. Off: always type keys.",
+            "order": 10
+          },
           "devdesk.web.cloudflare.team": {
             "type": "string",
             "default": "",
             "scope": "machine",
             "markdownDescription": "For the `cloudflare` tunnel: your Cloudflare One team name (`<team>.cloudflareaccess.com`). Empty: every request is denied.",
-            "order": 10
+            "order": 11
           },
           "devdesk.web.cloudflare.audience": {
             "type": "string",
             "default": "",
             "scope": "machine",
             "markdownDescription": "For the `cloudflare` tunnel: the Application Audience (AUD) Tag of the Access application in front of `#devdesk.web.publicHost#`. Empty: every request is denied.",
-            "order": 11
+            "order": 12
           },
           "devdesk.web.ngrok.oauthProvider": {
             "type": "string",
@@ -2576,7 +2582,7 @@
             "default": "google",
             "scope": "machine",
             "markdownDescription": "For the `ngrok` tunnel: the account visitors sign in with; only the emails in `#devdesk.web.allowedUsers#` get through.",
-            "order": 12
+            "order": 13
           },
           "devdesk.web.projectDays": {
             "type": "number",
@@ -2584,7 +2590,7 @@
             "minimum": 0,
             "maximum": 3650,
             "markdownDescription": "Web access serves every project (workspace root) a VS Code window on this machine opened in the last this many days, and the page switches between them. `0`: only the project of the window that ran Start.",
-            "order": 13
+            "order": 14
           }
         }
       }

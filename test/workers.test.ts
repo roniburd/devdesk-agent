@@ -2,7 +2,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { PaneBusy } from '../src/core/answerFiles';
 import { buildBoard } from '../src/core/board';
+import { DialogOpenedError } from '../src/core/paneScreen';
 import type { SessionCard } from '../src/core/sessions';
 import {
   cardsWithWorkers,
@@ -23,6 +25,7 @@ import {
   replyText,
   taskOfCard,
   teamText,
+  typeMail,
   workerActive,
   workerAllowArgs,
   workerPrompt,
@@ -178,6 +181,26 @@ describe('the coordinator', () => {
     const b = box(task('w-000001'), { t: 'reply', id: 'r-1111', task: 'w-000001', text: 'use main', at: 1 });
     expect(pendingReplies(b).map((r) => r.id)).toEqual(['r-1111']);
     expect(replyText(b.replies[0], 'devdesk')).toMatch(/^Your coordinator answers: use main\n\nContinue the task; .*devdesk worker done --task w-000001/);
+  });
+
+  it('counts a reply or nudge left at the prompt by a dialog as delivered, and tries one again only when the pane was busy', async () => {
+    expect(await typeMail(async () => undefined)).toEqual({ outcome: 'sent' });
+    // The text is typed but not sent: typing it again once the prompt is free would send it twice.
+    const left = await typeMail(async () => {
+      throw new DialogOpenedError('cc-a');
+    });
+    expect(left).toMatchObject({ outcome: 'left', message: expect.stringContaining('"cc-a"') });
+    // Web access held the pane: nothing was typed.
+    expect(
+      await typeMail(async () => {
+        throw new PaneBusy();
+      }),
+    ).toEqual({ outcome: 'busy' });
+    await expect(
+      typeMail(async () => {
+        throw new Error('it does not run in tmux');
+      }),
+    ).rejects.toThrow('it does not run in tmux');
   });
 });
 

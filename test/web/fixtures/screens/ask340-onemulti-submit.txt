@@ -1,0 +1,14 @@
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Colors
+
+  Which colors do you like?
+    1. [ ] Red
+           Bold and warm.
+    2. [ ] Green
+           Fresh and natural.
+    3. [✔] Blue
+           Calm and cool.
+    4. [ ] Type something else
+  ❯    Submit
+
+  ↑/↓ to navigate · Enter to confirm · Esc to cancel

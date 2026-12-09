@@ -6,6 +6,8 @@ import type { BoardSessions } from '../src/board/boardSessions';
 import type { SubmitContext } from '../src/board/types';
 import type { BoardComposer } from '../src/boardComposer';
 import { BUILTINS, classifySubmission } from '../src/core/builtins';
+import { PaneBusy } from '../src/core/answerFiles';
+import { DialogOpenedError } from '../src/core/paneScreen';
 import { currentCard, runningSessions, sessionEnded } from '../src/core/sessionSend';
 import type { LaunchChoice } from '../src/core/composer';
 import type { SessionCard } from '../src/core/sessions';
@@ -216,6 +218,27 @@ describe('category C: sent to a running session', () => {
       throw new Error('permission denied');
     };
     expect(await dispatch(t.ctx)).toEqual({ clear: false, error: 'Cannot type into "Session a": permission denied' });
+  });
+
+  it('says the text is typed, not sent, when a dialog opened while it was typed', async () => {
+    const t = context('/diff');
+    t.ctx.composer.sessions.typeInto = async () => {
+      throw new DialogOpenedError('Session a');
+    };
+    expect(await dispatch(t.ctx)).toEqual({ clear: false });
+    expect(notices(t.posted).at(-1)).toMatchObject({ text: expect.stringMatching(/^A question or dialog opened in "Session a" before the text was sent/) });
+  });
+
+  it('says web access is answering there, with Open session and Try again, when it holds the pane', async () => {
+    const t = context('/diff');
+    t.ctx.composer.sessions.typeInto = async () => {
+      throw new PaneBusy();
+    };
+    expect(await dispatch(t.ctx)).toEqual({ clear: false });
+    const n = notices(t.posted).at(-1) as { tone?: string; text?: string; actions?: { label: string }[] };
+    expect(n).toMatchObject({ tone: 'warning', text: 'DevDesk web access is answering Claude in this session; try again in a moment.' });
+    expect(n.actions?.map((a) => a.label)).toEqual(['Open session', 'Try again']);
+    expect(t.typed).toEqual([]);
   });
 
   it('says the session has ended (not the tmux error) when it ended between the pick and the send', async () => {

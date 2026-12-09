@@ -1,12 +1,13 @@
 import { tmpdir } from 'node:os';
 import * as vscode from 'vscode';
-import { readPromptScreen, typeIntoPane } from '../core/paneScreen';
+import { readPromptScreen, typeIntoClaudePrompt } from '../core/paneScreen';
+import { typeWithPaneLock } from '../core/answerFiles';
 import { readCardProgramStatus, screenWithProgramStatus } from '../core/programStatus';
 import { processAlive } from '../core/sessions';
 import type { SessionCard } from '../core/sessions';
-import { currentCard, NEW_SESSION, type PromptScreen, runningSessions, sessionEnded, sessionPicks } from '../core/sessionSend';
+import { currentCard, NEW_SESSION, type PromptScreen, runningSessions, sessionEnded, sessionPicks, sessionTitle } from '../core/sessionSend';
 import { paneTarget } from '../core/tmux';
-import { boardPasteSettleMs, programStatusDir, sessionsTmux, sessionsTmuxServer } from '../config';
+import { answersDir, boardPasteSettleMs, programStatusDir, sessionsTmux, sessionsTmuxServer } from '../config';
 import { cardServer } from '../claudeSessions';
 import type { SessionsModel } from '../sessionsModel';
 import { openSessionCard, type SessionRowSelector } from '../sessionsCommands';
@@ -84,12 +85,24 @@ export class BoardSessions {
    * Enters `text` (as one command line: `commandLine`) at Claude's prompt in the session's pane: the `/name ` before an
    * argument typed, the rest as one bracketed paste through a tmux paste buffer of its own (`commandParts`), then Enter
    * once Claude has taken it in (`devdesk.board.pasteSettleMs`). With `multiline`, text that is not a `/command` keeps
-   * its line breaks (a bracketed paste of several lines is one prompt; only a `/command` must be one line).
+   * its line breaks (a bracketed paste of several lines is one prompt; only a `/command` must be one line). The pane and
+   * Claude's own report are read again right before Enter: when a question or dialog opened meanwhile, which would take
+   * the Enter as its answer, no Enter is sent and it throws `DialogOpenedError` (the text stays typed). It types while
+   * holding the pane's lock, which web access holds while it answers or types there: when web access keeps it longer
+   * than BOARD_PANE_WAIT_MS, nothing is typed and it throws `PaneBusy`.
    */
   async typeInto(card: SessionCard, text: string, opts: { multiline?: boolean } = {}): Promise<void> {
     const pane = paneOf(card);
     if (!pane) throw new Error('it does not run in tmux');
-    await typeIntoPane(pane.tmux, pane.target, text, { tmpDir: tmpdir(), settleMs: boardPasteSettleMs(), multiline: opts.multiline });
+    await typeWithPaneLock(answersDir(), pane.server, pane.target, () =>
+      typeIntoClaudePrompt(pane.tmux, pane.target, text, {
+        tmpDir: tmpdir(),
+        settleMs: boardPasteSettleMs(),
+        multiline: opts.multiline,
+        title: sessionTitle(card),
+        programStatus: () => readCardProgramStatus(programStatusDir(), card, processAlive),
+      }),
+    );
   }
 
   /** Whether the session has ended (stopped, or its tmux session gone), as the sessions are just refreshed. */
@@ -108,8 +121,9 @@ export class BoardSessions {
   }
 }
 
-/** The session's tmux runner and pane target; undefined outside tmux. */
+/** The session's tmux server, runner and pane target; undefined outside tmux. */
 function paneOf(card: SessionCard) {
   const target = paneTarget(card);
-  return target ? { target, tmux: sessionsTmux(cardServer(card)) } : undefined;
+  const server = cardServer(card);
+  return target ? { target, server, tmux: sessionsTmux(server) } : undefined;
 }

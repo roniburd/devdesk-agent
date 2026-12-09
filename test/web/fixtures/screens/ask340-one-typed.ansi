@@ -1,0 +1,11 @@
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [1mAsk[0m[38;5;246m · [39mPet
+
+  Which pet do you prefer?
+    [38;5;246m1.[39m Cat
+       [38;5;246mIndependent, low-maintenance, and quiet.[39m
+    [38;5;246m2.[39m Dog
+       [38;5;246mLoyal, active, and[39m [38;5;246meager[39m [38;5;246mto play.[39m
+  [38;5;153m❯[39m [38;5;246m3.[39m a parrot named Polly[7m [0m
+
+  [38;5;246m↑/↓[39m [38;5;246mto[39m [38;5;246mnavigate[39m [38;5;246m·[39m [38;5;246mEnter[39m [38;5;246mto[39m [38;5;246msubmit[39m [38;5;246m·[39m [38;5;246mctrl+g[39m [38;5;246mto edit in VS Code · Esc to cancel[39m

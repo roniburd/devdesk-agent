@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { tmpdir } from 'node:os';
-import { claudeRunsIn, readPaneScreen, readPromptScreen, typeIntoPane } from '../src/core/paneScreen';
+import { claudeRunsIn, DialogOpenedError, paneShowsDialog, readPaneScreen, readPromptScreen, typeIntoClaudePrompt, typeIntoPane } from '../src/core/paneScreen';
+import type { ProgramStatus } from '../src/core/programStatus';
 import { DIALOG_SCREEN, EMPTY_SCREEN, fakeTmux, processTable, WORKING_SCREEN } from './web/fakes';
 
 const claudeUnder100 = async () => processTable([[100, 1, 'sh'], [101, 100, 'claude']]);
@@ -80,5 +81,48 @@ describe('typeIntoPane', () => {
 
   it('refuses a bad target', async () => {
     await expect(typeIntoPane(fakeTmux().run, 'cc-main', 'x', o(0))).rejects.toThrow();
+  });
+});
+
+describe('paneShowsDialog', () => {
+  it('sees a dialog when no prompt box shows, or when Claude reports it is blocked', () => {
+    expect(paneShowsDialog(true, undefined)).toBe(false);
+    expect(paneShowsDialog(false, undefined)).toBe(true);
+    expect(paneShowsDialog(true, { state: 'blocked' } as ProgramStatus)).toBe(true);
+    expect(paneShowsDialog(true, { state: 'working' } as ProgramStatus)).toBe(false);
+  });
+});
+
+describe('typeIntoClaudePrompt', () => {
+  const o = { tmpDir: tmpdir(), settleMs: 0, title: 'Fix it', listProcesses: claudeUnder100 };
+  const sendKeys = (calls: string[][]) => calls.filter((c) => c[0] === 'send-keys');
+
+  it('reads the pane again before Enter, then presses it when no dialog opened', async () => {
+    const tmux = fakeTmux({ capture: EMPTY_SCREEN });
+    await typeIntoClaudePrompt(tmux.run, '%3', 'hello', o);
+    expect(tmux.calls.map((c) => c[0])).toEqual(['load-buffer', 'paste-buffer', 'capture-pane', 'send-keys']);
+    expect(sendKeys(tmux.calls)).toEqual([['send-keys', '-t', '%3', 'Enter']]);
+  });
+
+  it('keeps Enter back and throws when a dialog opened while the paste settled', async () => {
+    const t = fakeTmux({ capture: EMPTY_SCREEN });
+    let pasted = false;
+    const run: typeof t.run = async (args) => {
+      if (args[0] === 'paste-buffer') pasted = true;
+      if (args[0] === 'capture-pane' && pasted) return fakeTmux({ capture: DIALOG_SCREEN }).run(args);
+      return t.run(args);
+    };
+    const err = await typeIntoClaudePrompt(run, '%3', 'hello', o).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DialogOpenedError);
+    expect((err as Error).message).toMatch(/^A question or dialog opened in "Fix it" before the text was sent/);
+    expect(t.calls.map((c) => c[0])).toContain('paste-buffer');
+    expect(sendKeys(t.calls)).toEqual([]);
+  });
+
+  it('keeps Enter back when Claude reports a dialog the screen does not show', async () => {
+    const tmux = fakeTmux({ capture: EMPTY_SCREEN });
+    const programStatus = async () => ({ state: 'blocked' }) as ProgramStatus;
+    await expect(typeIntoClaudePrompt(tmux.run, '%3', 'hello', { ...o, programStatus })).rejects.toBeInstanceOf(DialogOpenedError);
+    expect(sendKeys(tmux.calls)).toEqual([]);
   });
 });

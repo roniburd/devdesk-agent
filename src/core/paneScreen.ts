@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { claudeIsWorking, claudePromptIsEmpty, claudePromptShown, paneScreenArgs, parsePaneScreen } from './claudePrompt';
 import { findDescendant, listProcesses, type ProcessTable } from './processes';
+import { type ProgramStatus, programStatusBlocksArrow } from './programStatus';
 import { isClaudeCommand } from './sessions';
 import type { PromptScreen } from './sessionSend';
 import { commandLine, commandParts, FIELD_SEP, isShellCommand, pastedText, pasteArgs, pasteBufferName, pasteSubmitDelayMs, type TmuxRunner, typeArgs } from './tmux';
@@ -95,4 +96,44 @@ export async function typeIntoPane(tmux: TmuxRunner, target: string, text: strin
   if (o.beforeSubmit && !(await o.beforeSubmit())) return false;
   await tmux(submit);
   return true;
+}
+
+/**
+ * True when a question or dialog is open in the pane: Claude's prompt box is not shown (`promptShown` from
+ * `readPaneScreen`), or Claude's own report (OSC 7501) says it is blocked on one. Enter would answer it.
+ */
+export const paneShowsDialog = (promptShown: boolean, status: ProgramStatus | undefined): boolean => !promptShown || programStatusBlocksArrow(status);
+
+/** Thrown by `typeIntoClaudePrompt` when a question or dialog opened while the paste settled: the text is typed, not sent. */
+export class DialogOpenedError extends Error {
+  constructor(title: string) {
+    super(`A question or dialog opened in "${title}" before the text was sent: it is typed at Claude's prompt, not sent. Answer it, clear what is typed, then send again.`);
+    this.name = 'DialogOpenedError';
+  }
+}
+
+export interface ClaudePromptOptions extends Omit<TypeOptions, 'beforeSubmit'> {
+  /** The session's name in the message of a `DialogOpenedError`. */
+  title: string;
+  /** Claude's own report for the pane (OSC 7501), read again right before Enter; undefined without one. */
+  programStatus?: () => Promise<ProgramStatus | undefined>;
+  /** The process table (`listProcesses`), for tests. */
+  listProcesses?: () => Promise<ProcessTable | undefined>;
+}
+
+/**
+ * `typeIntoPane`, with the pane and Claude's report read again right before Enter: a question or dialog that opened
+ * while the paste settled would take the Enter as its answer (a permission dialog's "Yes"), so then no Enter is sent
+ * and it throws `DialogOpenedError`. The text stays typed at Claude's prompt.
+ */
+export async function typeIntoClaudePrompt(tmux: TmuxRunner, target: string, text: string, o: ClaudePromptOptions): Promise<void> {
+  const { title, programStatus, listProcesses: list, ...type } = o;
+  const sent = await typeIntoPane(tmux, target, text, {
+    ...type,
+    beforeSubmit: async () => {
+      const { promptShown } = await readPaneScreen(tmux, target, list);
+      return !paneShowsDialog(promptShown, await programStatus?.());
+    },
+  });
+  if (!sent) throw new DialogOpenedError(title);
 }

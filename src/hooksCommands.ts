@@ -1,6 +1,7 @@
 import { watch } from 'node:fs';
 import { homedir } from 'node:os';
 import * as vscode from 'vscode';
+import { answerHookApplies } from './core/answerHook';
 import { type HookFileResult, type HooksStatus, installHooksInto, parseClaudeVersion, readHooksInstalled, readHooksStatus, removeHooksFrom } from './core/hooks';
 import { join } from 'node:path';
 import { claudeAccounts, claudeConfigDir, claudeInvocation, sessionsStateDir, shownPath } from './config';
@@ -140,6 +141,7 @@ export async function installHooksCommand(): Promise<boolean> {
           ? `This version of DevDesk needs its hooks in ${settings} updated so every session shows its status.`
           : `DevDesk adds hooks to ${settings} so the Claude view can show what each session is doing: working, waiting for you, or done.`) +
         (statuses.length > 1 ? ' (one settings file per Claude account, devdesk.claude.accounts)' : '') +
+        (answerHookApplies(version) ? " It also lets web access answer Claude's prompts directly; the terminal dialog stays usable." : '') +
         '\n\nYour other settings stay as they are, and the file is backed up first. ' +
         'New sessions show their status right away; restart running ones to see theirs.',
     },

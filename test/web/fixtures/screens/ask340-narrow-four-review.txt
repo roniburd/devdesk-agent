@@ -1,0 +1,13 @@
+────────────────────────────────────────────────────────────
+  Ask  Breakfast ✔   Lunchtime ✔   Dinnertime ✔
+   Dessert ✔   Submit
+
+  Breakfast:   A
+  Lunchtime:   B
+  Dinnertime:  A
+  Dessert:     B
+
+  ❯ 1. Submit answers
+    2. Cancel
+
+  ←/→ to switch · Enter to select · Esc to cancel

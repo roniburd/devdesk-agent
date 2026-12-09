@@ -1,0 +1,14 @@
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Size   Toppings ✔   Submit
+
+  Which toppings would you like?
+    1. [✔] Cheese
+           Melted cheese topping.
+    2. [✔] Olives
+           Sliced olives.
+    3. [ ] Basil
+           Fresh basil leaves.
+  ❯ 4. [✔] pepperoni
+       Next
+
+  ↑/↓ to navigate · Enter to confirm · ctrl+g to edit in VS Code · Esc to cancel

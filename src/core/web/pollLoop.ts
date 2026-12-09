@@ -4,6 +4,11 @@ export interface PollLoop {
   start(): void;
   /** Stops it: a tick under way finishes, but nothing more is scheduled. */
   stop(): void;
+  /**
+   * While the loop runs, a tick now instead of at its time: at once when none is under way, else right after the one
+   * under way (a tick that started before the change it is asked for may have missed it). Does nothing when stopped.
+   */
+  now(): void;
 }
 
 /**
@@ -14,6 +19,7 @@ export function pollLoop(tick: () => Promise<void>, ms: number): PollLoop {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let ticking = false;
   let wanted = false;
+  let again = false;
   const schedule = () => {
     timer = setTimeout(() => void run(), ms);
   };
@@ -27,6 +33,11 @@ export function pollLoop(tick: () => Promise<void>, ms: number): PollLoop {
     } finally {
       ticking = false;
     }
+    if (again && wanted && !timer) {
+      again = false;
+      return void run();
+    }
+    again = false;
     if (wanted && !timer) schedule();
   };
   return {
@@ -36,8 +47,18 @@ export function pollLoop(tick: () => Promise<void>, ms: number): PollLoop {
     },
     stop: () => {
       wanted = false;
+      again = false;
       clearTimeout(timer);
       timer = undefined;
+    },
+    now: () => {
+      if (!wanted) return;
+      if (ticking) {
+        again = true;
+        return;
+      }
+      clearTimeout(timer);
+      void run();
     },
   };
 }

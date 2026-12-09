@@ -2,13 +2,16 @@ import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
+import { claudeModeOf } from '../acp';
+import { type Claim, claim, claimKey, claimStale, claimToolId, createSettle, finishClaim, type HookDecision, readClaim, readHookRequests, readSettle, releaseClaim, withPaneLock } from '../answerFiles';
+import { FileLockBusy } from '../fileLock';
 import { configDirOfTranscript } from '../accounts';
 import { accountEnv, accountOfTranscript } from '../accounts';
 import { claudeSpinner } from '../claudePrompt';
-import { readPaneScreen, typeIntoPane } from '../paneScreen';
-import { type ProgramStatus, programStatusBlocksArrow, screenWithProgramStatus } from '../programStatus';
+import { paneShowsDialog, readPaneScreen, typeIntoPane } from '../paneScreen';
+import { type ProgramStatus, screenWithProgramStatus } from '../programStatus';
 import type { ProcessTable } from '../processes';
-import { runningCopy, type SessionCard } from '../sessions';
+import { processAlive, runningCopy, type SessionCard } from '../sessions';
 import type { RegistryEntry } from '../sessionInfo';
 import { claudeGone, claudeWorking, replyBlocker, sessionTitle } from '../sessionSend';
 import { claudeLaunchCommand, tmuxStartCommand } from '../sessionStart';
@@ -31,10 +34,11 @@ import { readTail } from '../transcriptTail';
 import type { Feature } from '../worktrees';
 import { ansiToSpans } from './ansi';
 import { ANSWER_TIMEOUT_MS, type AnswerIo, driveAnswer } from './answer';
-import { answerSheet, answerText, knownDialog, type PendingTool, pendingTools, planFilePath, screenHash, toolResultOf } from './answerSheet';
+import { answerSheet, answerText, knownDialog, type PendingTool, pendingTools, planFilePath, screenHash, type SheetHints, toolResultOf } from './answerSheet';
 import { parseDialog } from './dialogScreen';
+import { hookDecision, matchRequest, type RecordWait } from './hookAnswer';
 import { claudeMode } from './claudeMode';
-import { screenContextPct, transcriptMeta } from './sessionMeta';
+import { screenContextPct, transcriptClaudeVersion, transcriptMeta } from './sessionMeta';
 import { startingUp, toWebCard, type WebView } from './cards';
 import type { DaemonConfig } from './config';
 import { clearLineArgs, keyArgs } from './keys';
@@ -42,7 +46,9 @@ import { workProgress } from './progress';
 import { DETAIL_MAX_TAIL_BYTES, DETAIL_TAIL_BYTES, DETAIL_TURNS, transcriptTurns } from './transcript';
 import { launchArgs, webModels } from './composer';
 import type {
+  AnsweredInfo,
   AnswerRequest,
+  AnswerSheet,
   ErrorCode,
   ErrorResponse,
   NewSessionRequest,
@@ -74,6 +80,19 @@ export interface ActionDeps {
    * a `plans` folder in one of them (or in the session's own, from its transcript's path). Default: ~/.claude.
    */
   claudeDirs?: readonly string[];
+  /**
+   * `<stateDir>/answers` once `ensureAnswersDir` found it safe: every action in a pane then also holds the pane's lock
+   * there (the Claude Board and other daemons take it too), and every answer claims its sheet first, so of two answers to
+   * one question only the first is sent. Unset: neither, as before.
+   */
+  answersDir?: string;
+  /**
+   * `devdesk.web.hookAnswers` (DaemonConfig.hookAnswers): with `answersDir`, an answer the session's answer hook can
+   * give goes through it (`hookDecision`) rather than keys.
+   */
+  hookAnswers?: boolean;
+  /** The daemon's log: how each answer went (`answer <card> via hook|keys|hook->keys`), never what it said. */
+  log?: (line: string) => void;
 }
 
 /**
@@ -86,13 +105,18 @@ async function paneScreen(card: SessionCard, tmux: TmuxRunner, target: string, d
   const status = await d.programStatus?.(card);
   mark?.('program status');
   const screen = screenWithProgramStatus(read.screen, status);
-  return { ...read, screen: { ...read.screen, ...screen }, dialogOpen: !read.promptShown || programStatusBlocksArrow(status) };
+  return { ...read, screen: { ...read.screen, ...screen }, dialogOpen: paneShowsDialog(read.promptShown, status) };
 }
 
 export type ActionResult<T> = { status: 200 | 201; body: T } | { status: 400 | 404 | 409 | 410 | 413 | 502; body: ErrorResponse };
 
 type ErrorStatus = 400 | 404 | 409 | 410 | 413 | 502;
 const fail = (status: ErrorStatus, code: ErrorCode, error: string): { status: ErrorStatus; body: ErrorResponse } => ({ status, body: { error, code } });
+/** 409 `answered`: someone answered the question or dialog first. */
+const answeredFail = (info: AnsweredInfo): { status: ErrorStatus; body: ErrorResponse } => ({
+  status: 409,
+  body: { error: info.self ? 'Already answered.' : info.by === 'terminal' ? 'Already answered in the terminal.' : 'Already answered on another device.', code: 'answered', answered: info },
+});
 const ended = () => fail(410, 'ended', 'The session has ended.');
 const tmuxFailed = (err: unknown) => fail(502, 'tmux', `tmux failed: ${(err as Error).message}`);
 const NO_SCREEN: ScreenState = { empty: false, dialog: false, working: false, inMode: false, exited: false };
@@ -108,16 +132,17 @@ export async function detailTurns(path: string): Promise<Turn[]> {
 }
 
 /**
- * `detailTurns`, with the tool calls still waiting for their result (an AskUserQuestion, a permission prompt's) and the
- * model, effort and context the transcript's end names (`transcriptMeta`).
+ * `detailTurns`, with the tool calls still waiting for their result (an AskUserQuestion, a permission prompt's), the
+ * model, effort and context the transcript's end names (`transcriptMeta`), and its Claude Code version.
  */
-export async function detailTail(path: string): Promise<{ turns: Turn[]; pending: PendingTool[]; meta: SessionMeta }> {
+export async function detailTail(path: string): Promise<{ turns: Turn[]; pending: PendingTool[]; meta: SessionMeta; version?: string }> {
   for (let bytes = DETAIL_TAIL_BYTES; ; bytes *= 2) {
     const tail = await readTail(path, bytes);
     if (!tail) return { turns: [], pending: [], meta: {} };
     const turns = transcriptTurns(tail.lines);
     if (turns.filter((t) => t.kind !== 'tool').length >= DETAIL_TURNS || tail.bytes <= bytes || bytes >= DETAIL_MAX_TAIL_BYTES) {
-      return { turns, pending: pendingTools(tail.lines), meta: transcriptMeta(tail.lines) };
+      const version = transcriptClaudeVersion(tail.lines);
+      return { turns, pending: pendingTools(tail.lines), meta: transcriptMeta(tail.lines), ...(version ? { version } : {}) };
     }
   }
 }
@@ -172,18 +197,30 @@ type PaneAction = 'answer' | 'key' | 'send';
 const paneBusy = new Map<string, { run: Promise<unknown>; kind: PaneAction }>();
 export const PANE_WAIT_MS = 1500;
 export const PANE_ANSWER_WAIT_MS = 30_000;
-async function onePerPane<T>(key: string, title: string, kind: PaneAction, fn: () => Promise<ActionResult<T>>): Promise<ActionResult<T>> {
+/**
+ * With `d.answersDir`, the action also holds the pane's lock there (`withPaneLock`), which other daemons and the Claude
+ * Board take too; it waits for it as long as for an action of this process, and a lock still held then is 409 too.
+ */
+async function onePerPane<T>(server: string, target: string, title: string, kind: PaneAction, d: ActionDeps, fn: () => Promise<ActionResult<T>>): Promise<ActionResult<T>> {
+  const key = `${server}\n${target}`;
   const start = Date.now();
+  const busyFail = () => fail(409, 'blocked', `DevDesk is still answering or typing in "${title}": try again in a moment.`);
   let afterAnswer = false;
   while (paneBusy.has(key)) {
     const busy = paneBusy.get(key)!;
     afterAnswer ||= busy.kind === 'answer';
     const left = start + (busy.kind === 'answer' ? PANE_ANSWER_WAIT_MS : PANE_WAIT_MS) - Date.now();
-    if (left <= 0) return fail(409, 'blocked', `DevDesk is still answering or typing in "${title}": try again in a moment.`);
+    if (left <= 0) return busyFail();
     await Promise.race([busy.run.catch(() => undefined), new Promise((r) => setTimeout(r, left))]);
   }
   if (afterAnswer && kind === 'key') return fail(409, 'blocked', `Your answer to Claude's question in "${title}" went first, so the key was not pressed.`);
-  const run = fn();
+  const dir = d.answersDir;
+  const run = dir
+    ? withPaneLock(dir, server, target, fn, kind === 'answer' ? PANE_ANSWER_WAIT_MS : PANE_WAIT_MS).catch((err: unknown) => {
+        if (err instanceof FileLockBusy) return busyFail();
+        throw err;
+      })
+    : fn();
   const entry = { run, kind };
   paneBusy.set(key, entry);
   try {
@@ -192,6 +229,13 @@ async function onePerPane<T>(key: string, title: string, kind: PaneAction, fn: (
     if (paneBusy.get(key) === entry) paneBusy.delete(key);
   }
 }
+
+/** What the card's hook record says about the call its open dialog is about, for `answerSheet`. */
+const sheetHints = (card: SessionCard): SheetHints => ({ toolUseId: card.waitToolUseId, suggestions: card.waitSuggestions });
+
+/** The card's newest open wait, for `matchRequest`; undefined when its hook record says it waits on nothing. */
+const recordWait = (card: SessionCard): RecordWait | undefined =>
+  card.state === 'waiting' && card.waitKind ? { toolUseId: card.waitToolUseId, toolName: card.waitToolName, agentId: card.waitAgentId } : undefined;
 
 /** `mark` ends each step it takes (`turns`, `pane`), for the daemon's request timings. */
 export async function sessionDetail(card: SessionCard, o: WebView & { server: string }, d: ActionDeps, mark?: (step: string) => void): Promise<ActionResult<SessionDetail>> {
@@ -206,7 +250,7 @@ export async function sessionDetail(card: SessionCard, o: WebView & { server: st
     detail.screen = ansiToSpans(capture);
     detail.prompt = { ...screen, dialog: dialogOpen && !screen.exited && !screen.inMode };
     let dialog = detail.prompt.dialog ? parseDialog(capture) : undefined;
-    const sheet = dialog ? answerSheet(pending, dialog, await readPlan(pending, planDirs(card, d))) : undefined;
+    const sheet = dialog ? answerSheet(pending, dialog, await readPlan(pending, planDirs(card, d)), sheetHints(card)) : undefined;
     // Starting up, Claude's welcome screen shows no prompt box yet (and lists of its own): no dialog but a known one.
     if (detail.prompt.dialog && startingUp(card, o.now) && !(dialog && knownDialog(dialog, sheet))) {
       detail.prompt = { ...detail.prompt, dialog: false };
@@ -215,8 +259,15 @@ export async function sessionDetail(card: SessionCard, o: WebView & { server: st
     const numbered = dialog?.options.filter((x) => x.n !== undefined).length;
     if (numbered) detail.choices = numbered;
     detail.ended ||= screen.exited;
-    const mode = detail.prompt.dialog ? undefined : claudeMode(capture);
-    if (mode) detail.mode = mode;
+    // The screen wins whenever its status line shows the mode: Shift+Tab changes the mode and fires no hook, so the
+    // hook record can be behind. While a dialog covers the status line, or a frame is half drawn, the mode the hooks
+    // last reported stands in.
+    const screenMode = detail.prompt.dialog ? undefined : claudeMode(capture);
+    const mode = screenMode ?? claudeModeOf(card.permissionMode);
+    if (mode) {
+      detail.mode = mode;
+      detail.modeFrom = screenMode ? 'screen' : 'hook';
+    }
     const pct = screenContextPct(capture);
     if (pct !== undefined) detail.meta = { ...detail.meta, contextPct: pct };
     const progress = workProgress(card, claudeSpinner(capture), o.now);
@@ -237,7 +288,7 @@ export async function sessionDetail(card: SessionCard, o: WebView & { server: st
 export async function sendText(card: SessionCard, text: string, server: string, d: ActionDeps): Promise<ActionResult<OkResponse>> {
   const target = paneTarget(card);
   if (!target || claudeGone(card)) return ended();
-  return onePerPane(`${server}\n${target}`, sessionTitle(card), 'send', () => sendTextNow(card, text, server, d));
+  return onePerPane(server, target, sessionTitle(card), 'send', d, () => sendTextNow(card, text, server, d));
 }
 
 async function sendTextNow(card: SessionCard, text: string, server: string, d: ActionDeps): Promise<ActionResult<OkResponse>> {
@@ -288,7 +339,7 @@ export const CLEAR_ROUNDS = 40;
 export async function pressKey(card: SessionCard, key: WebKey, server: string, d: ActionDeps, o: { tray?: boolean } = {}): Promise<ActionResult<OkResponse>> {
   const target = paneTarget(card);
   if (!target || claudeGone(card)) return ended();
-  return onePerPane(`${server}\n${target}`, sessionTitle(card), 'key', () => pressKeyNow(card, key, server, d, o.tray === true));
+  return onePerPane(server, target, sessionTitle(card), 'key', d, () => pressKeyNow(card, key, server, d, o.tray === true));
 }
 
 async function pressKeyNow(card: SessionCard, key: WebKey, server: string, d: ActionDeps, tray: boolean): Promise<ActionResult<OkResponse>> {
@@ -332,12 +383,64 @@ const ANSWER_KEYS = new Set(['1', '2', '3', '4', '5', '6', '7', '8', '9', 'Up', 
  * open, or a screen that is not as the step expects -> 409 saying what it shows (what was pressed until then stays
  * pressed: the user finishes on the Screen tab); tmuxTargetGone -> 410; other tmux error -> 502.
  */
-export async function answerSession(card: SessionCard, req: AnswerRequest, server: string, d: ActionDeps, o: { timeoutMs?: number; resultWaitMs?: number } = {}): Promise<ActionResult<OkResponse>> {
+export async function answerSession(card: SessionCard, req: AnswerRequest, server: string, d: ActionDeps, o: AnswerOptions = {}): Promise<ActionResult<OkResponse>> {
   const target = paneTarget(card);
   if (!target || claudeGone(card)) return ended();
   const tmux = d.tmux(server);
   const title = sessionTitle(card);
-  return onePerPane(`${server}\n${target}`, title, 'answer', () => answerNow(card, req, target, tmux, title, d, o));
+  return onePerPane(server, target, title, 'answer', d, () => answerNow(card, req, target, tmux, title, d, o));
+}
+
+export interface AnswerOptions {
+  timeoutMs?: number;
+  resultWaitMs?: number;
+  /** HOOK_PICKUP_MS and HOOK_CLOSE_MS, shorter in tests. */
+  hookPickupMs?: number;
+  hookCloseMs?: number;
+  /** Who answers (the proxy's user), for the claim. */
+  user?: string;
+}
+
+/** The session id the card's answer files go under (`answers/<sid>/`), when it has one fit for a folder name. */
+const claimSid = (card: SessionCard): string | undefined => (card.sessionId && /^[A-Za-z0-9_-]{1,128}$/.test(card.sessionId) ? card.sessionId : undefined);
+
+/** A claim as `AnsweredInfo`, `self` when the tab that sent `req` made it. */
+const claimInfo = (c: Claim, req: AnswerRequest): AnsweredInfo => ({
+  by: c.by,
+  via: c.via,
+  at: c.doneAt ?? c.at,
+  ...(req.clientId && c.clientId === req.clientId ? { self: true as const } : {}),
+});
+
+/**
+ * Who answered the sheet `req` was meant for, now that it is no longer the one open (`now`, the sheet open now, if
+ * any): its claim, when one is done or still being answered (not `claimStale`), else, for a sheet about a tool call
+ * (`t-` claim key), the session's terminal when the transcript's end (`lines`) has the call's result or no longer has it
+ * waiting. Undefined when neither tells (the question changed for another reason).
+ */
+export async function answeredElsewhere(card: SessionCard, req: AnswerRequest, now: AnswerSheet | undefined, lines: readonly string[], dir: string | undefined, at = Date.now()): Promise<AnsweredInfo | undefined> {
+  const key = claimKey(req.sheet);
+  const sid = claimSid(card);
+  if (dir && sid) {
+    const c = await readClaim(dir, sid, key).catch(() => undefined);
+    if (c && !claimStale(c, at)) return claimInfo(c, req);
+  }
+  const tool = claimToolId(key);
+  // The same call is still asked about (a new call joined it, or its screen was redrawn): not answered.
+  if (!tool || !lines.length || (now && claimKey(now) === key)) return undefined;
+  if (toolResultOf(lines, tool) || !pendingTools(lines).some((t) => t.id === tool)) return { by: 'terminal', at };
+  return undefined;
+}
+
+/**
+ * Whether the choice `req` picks is marked `confirm` on sheet `s` (it grants more than this once): a permission
+ * prompt's row, or the choice of a one-tap question (one question, one choice, no text of your own).
+ */
+function picksRisky(s: AnswerSheet, req: AnswerRequest): boolean {
+  if (s.kind === 'dialog' && req.kind === 'dialog') return s.options[req.choice]?.confirm === true;
+  if (s.kind !== 'question' || req.kind !== 'question' || s.questions.length !== 1 || req.answers.length !== 1) return false;
+  const [q, a] = [s.questions[0], req.answers[0]];
+  return !q.multiSelect && a.choices.length === 1 && !a.text && q.options[a.choices[0]]?.confirm === true;
 }
 
 /** How long an answer waits for its tool result in the transcript, to check what Claude Code made of it. */
@@ -366,20 +469,146 @@ export async function notTaken(path: string, tool: string, req: AnswerRequest, w
   }
 }
 
-async function answerNow(card: SessionCard, req: AnswerRequest, target: string, tmux: TmuxRunner, title: string, d: ActionDeps, o: { timeoutMs?: number; resultWaitMs?: number }): Promise<ActionResult<OkResponse>> {
+/** How long an answer through the hook waits for the hook to take it (its settle file) before it presses keys instead. */
+export const HOOK_PICKUP_MS = 2000;
+/** How long an answer the hook took waits for the dialog to close before it says Claude did not take it. */
+export const HOOK_CLOSE_MS = 4000;
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/**
+ * The answer, step by step: the pane's screen (exited -> 410, copy mode -> 409); the sheet open now, rebuilt from the
+ * screen and the transcript; when it is not the one answered, who answered it (`answeredElsewhere`: 409 `answered`),
+ * else 409 "changed"; a choice marked `confirm` without the second tap's `confirmed` (from a page that sends
+ * `clientId`) -> 400; with answer hooks on (`d.hookAnswers`), the hook request the sheet is about and the decision it
+ * would print (`matchRequest`, `hookDecision`), the sheet read once more; the sheet's claim (lost -> 409 `answered`),
+ * naming the request and the decision when there is one. Then either the hook prints it (`answerByHook`) or the keys
+ * go (`driveAnswer`), and what Claude Code made of the answer is checked (`notTaken`). The claim is done once the
+ * dialog closed, and released when the answer failed with the dialog still open, so another tap can answer it.
+ */
+async function answerNow(card: SessionCard, req: AnswerRequest, target: string, tmux: TmuxRunner, title: string, d: ActionDeps, o: AnswerOptions): Promise<ActionResult<OkResponse>> {
+  const sid = claimSid(card);
+  const dir = sid ? d.answersDir : undefined;
+  let held: { key: string; token: string } | undefined;
+  /** Ends the claim held: done when the dialog closed (the sheet is gone either way), else released. */
+  const settle = async (closed: boolean) => {
+    if (!held || !dir || !sid) return;
+    const { key, token } = held;
+    held = undefined;
+    if (closed) await finishClaim(dir, sid, key, token, { state: 'done', doneAt: Date.now() }).catch(() => undefined);
+    else await releaseClaim(dir, sid, key, token).catch(() => undefined);
+  };
+  const dialogClosed = async () => {
+    try {
+      const r = await paneScreen(card, tmux, target, d);
+      return !r.dialogOpen || r.screen.exited;
+    } catch {
+      return false;
+    }
+  };
+  /** The pane and, while a dialog is open, the sheet it makes with the transcript, as the page's detail builds it. */
+  const sheetNow = async () => {
+    const read = await paneScreen(card, tmux, target, d);
+    if (read.screen.exited || read.screen.inMode || !read.dialogOpen) return { read };
+    const tail = card.transcriptPath ? await detailTail(card.transcriptPath) : { pending: [] as PendingTool[], version: undefined };
+    const dialog = parseDialog(read.capture);
+    const sheet = answerSheet(tail.pending, dialog, await readPlan(tail.pending, planDirs(card, d)), sheetHints(card));
+    return { read, dialog, sheet, pending: tail.pending, version: tail.version };
+  };
+  /** Who answered first, when the sheet answered is not the one open now (`now`). */
+  const elsewhere = async (now: AnswerSheet | undefined) => {
+    const lines = card.transcriptPath ? ((await readTail(card.transcriptPath, DETAIL_TAIL_BYTES))?.lines ?? []) : [];
+    return answeredElsewhere(card, req, now, lines, dir);
+  };
+  /** 409 for an answer to a sheet that is not the one open (`now`): who answered it, else that it changed. */
+  const notOpen = async (now: AnswerSheet | undefined) => {
+    const info = await elsewhere(now);
+    if (info) return answeredFail(info);
+    return fail(409, 'blocked', `The question changed before your answer was sent, so nothing was answered. Look at it again${now ? '' : ' on the Screen tab'}.`);
+  };
+  const logRoute = (route: 'hook' | 'keys' | 'hook->keys') => d.log?.(`answer ${card.id} via ${route}`);
   try {
-    const first = await paneScreen(card, tmux, target, d);
-    if (first.screen.exited) return ended();
-    if (first.screen.inMode) return fail(409, 'blocked', `"${title}" is scrolled back (tmux copy mode): leave it (q or Escape in its terminal), then try again.`);
-    if (!first.dialogOpen) return fail(409, 'blocked', `No question or dialog is open in "${title}" any more, so nothing was answered.`);
-    const { pending } = card.transcriptPath ? await detailTail(card.transcriptPath) : { pending: [] };
+    const first = await sheetNow();
+    if (first.read.screen.exited) return ended();
+    if (first.read.screen.inMode) return fail(409, 'blocked', `"${title}" is scrolled back (tmux copy mode): leave it (q or Escape in its terminal), then try again.`);
+    if (!first.read.dialogOpen || !first.dialog) {
+      const info = await elsewhere(undefined);
+      return info ? answeredFail(info) : fail(409, 'blocked', `No question or dialog is open in "${title}" any more, so nothing was answered.`);
+    }
     // The sheet as the screen and the transcript make it now must be the one answered: another prompt with the same
     // choices (the desktop answered the first) is never answered with what was meant for the first.
-    const dialog = parseDialog(first.capture);
-    const now = answerSheet(pending, dialog, await readPlan(pending, planDirs(card, d)));
-    if (!now || now.key !== req.sheet) {
-      return fail(409, 'blocked', `The question changed before your answer was sent, so nothing was answered. Look at it again${now ? '' : ' on the Screen tab'}.`);
+    const { dialog, pending } = first;
+    const now = first.sheet;
+    if (!now || now.key !== req.sheet) return notOpen(now);
+    // A page that names its tab sends the second tap of a risky choice as `confirmed`; one loaded before that never does.
+    if (req.clientId && req.confirmed !== true && picksRisky(now, req)) return fail(400, 'bad-request', 'Tap again to confirm.');
+    let hook: { nonce: string; decision: HookDecision } | undefined;
+    if (dir && sid && d.hookAnswers) {
+      const requests = await readHookRequests(dir, sid, Date.now(), processAlive, card.turnStartedAt);
+      const request = requests.length ? matchRequest(now, dialog, requests, recordWait(card)) : undefined;
+      const made = request ? hookDecision(now, request, req, first.version) : undefined;
+      if (request && made && 'decision' in made) {
+        // Finding the request took a moment: the sheet must still be the one answered.
+        const again = await sheetNow();
+        if (again.read.screen.exited) return ended();
+        if (!again.read.dialogOpen || !again.sheet || again.sheet.key !== req.sheet) return notOpen(again.sheet);
+        hook = { nonce: request.nonce, decision: made.decision };
+      }
     }
+    if (dir && sid) {
+      const key = claimKey(now);
+      const got = await claim(
+        dir,
+        sid,
+        key,
+        {
+          state: 'answering',
+          by: 'web',
+          via: hook ? 'hook' : 'keys',
+          ...(o.user !== undefined ? { user: o.user } : {}),
+          ...(req.clientId ? { clientId: req.clientId } : {}),
+          ...(req.msgId ? { msgId: req.msgId } : {}),
+          ...(hook ? { nonce: hook.nonce, decision: hook.decision } : {}),
+        },
+        // Under the pane's lock, a sheet open again after an answer by keys closed it is a new one.
+        { replaceDone: true },
+      );
+      if (!got.won) return answeredFail(got.claim ? claimInfo(got.claim, req) : { by: 'web', at: Date.now() });
+      held = { key, token: got.token };
+    }
+    if (hook && held && dir && sid) {
+      const taken = await hookTakes(dir, sid, hook.nonce, o.hookPickupMs ?? HOOK_PICKUP_MS);
+      if (taken) {
+        logRoute('hook');
+        // The hook printed the decision: never keys after that, which would answer whatever opens next.
+        const end = Date.now() + (o.hookCloseMs ?? HOOK_CLOSE_MS);
+        let closed = false;
+        for (;;) {
+          const r = await sheetNow().catch(() => undefined);
+          if (r && (r.read.screen.exited || !r.read.dialogOpen || !r.sheet || r.sheet.key !== req.sheet)) {
+            closed = true;
+            break;
+          }
+          if (Date.now() >= end) break;
+          await sleep(150);
+        }
+        if (!closed) {
+          await settle(false);
+          return fail(409, 'blocked', 'Claude did not take the answer; finish on the Screen tab.');
+        }
+        const tool = req.kind === 'dialog' ? undefined : req.tool;
+        const refused = tool && card.transcriptPath ? await notTaken(card.transcriptPath, tool, req, o.resultWaitMs ?? RESULT_WAIT_MS) : undefined;
+        if (refused) {
+          await settle(false);
+          return fail(409, 'blocked', `Claude did not take the answer: ${refused}`);
+        }
+        await settle(true);
+        return { status: 200, body: { ok: true } };
+      }
+      // Withdrawn (by this daemon, as the hook did not take it in time, or by the hook, which refused the decision): keys.
+      await finishClaim(dir, sid, held.key, held.token, { via: 'keys', nonce: undefined, decision: undefined }).catch(() => undefined);
+      logRoute('hook->keys');
+    } else logRoute('keys');
     const io: AnswerIo = {
       read: async () => {
         const r = await paneScreen(card, tmux, target, d);
@@ -394,18 +623,48 @@ async function answerNow(card: SessionCard, req: AnswerRequest, target: string, 
         // The text goes where the cursor is; the driver presses Enter itself once the row shows it.
         await typeIntoPane(tmux, target, text, { tmpDir: d.tmpDir, settleMs: d.settleMs ?? DEFAULT_PASTE_SETTLE_MS, multiline: true, beforeSubmit: async () => false });
       },
-      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+      sleep,
     };
-    const done = await driveAnswer(req, pending, io, { timeoutMs: o.timeoutMs ?? ANSWER_TIMEOUT_MS, ...(dialog && now.kind !== 'question' ? { screen: screenHash(dialog) } : {}) });
-    if (!done.ok) return fail(409, 'blocked', done.error);
+    const done = await driveAnswer(req, pending ?? [], io, { timeoutMs: o.timeoutMs ?? ANSWER_TIMEOUT_MS, ...(now.kind !== 'question' ? { screen: screenHash(dialog) } : {}) });
+    if (!done.ok) {
+      await settle(await dialogClosed());
+      return fail(409, 'blocked', done.error);
+    }
+    await settle(true);
     // What Claude Code made of it: a question or a plan's tool result, when it shows within RESULT_WAIT_MS.
     const tool = req.kind === 'dialog' ? undefined : req.tool;
     const refused = tool && card.transcriptPath ? await notTaken(card.transcriptPath, tool, req, o.resultWaitMs ?? RESULT_WAIT_MS) : undefined;
     if (refused) return fail(409, 'blocked', `Claude did not take the answer: ${refused}`);
   } catch (err) {
+    await settle(await dialogClosed());
     return tmuxTargetGone((err as Error).message) ? ended() : tmuxFailed(err);
   }
   return { status: 200, body: { ok: true } };
+}
+
+/**
+ * Whether the answer hook takes the decision of the claim on its request `nonce`: it says `taken` in the request's
+ * settle file within `pickupMs` (polled every 50 ms). When it has not, this daemon writes `withdrawn` there first (the
+ * file is made with O_EXCL, so the hook can no longer print), and the answer goes by keys; when the hook made the file
+ * in the meantime, what it says decides. A file the hook made but has not written yet counts as `taken` after a second:
+ * keys must never follow a decision the hook may have printed.
+ */
+async function hookTakes(dir: string, sid: string, nonce: string, pickupMs: number): Promise<boolean> {
+  const end = Date.now() + pickupMs;
+  for (;;) {
+    const s = await readSettle(dir, sid, nonce);
+    if (s) return s === 'taken';
+    if (Date.now() >= end) break;
+    await sleep(50);
+  }
+  if (await createSettle(dir, sid, nonce, 'withdrawn')) return false;
+  const written = Date.now() + 1000;
+  for (;;) {
+    const s = await readSettle(dir, sid, nonce);
+    if (s) return s === 'taken';
+    if (Date.now() >= written) return true;
+    await sleep(50);
+  }
 }
 
 async function clearPrompt(card: SessionCard, tmux: TmuxRunner, target: string, d: ActionDeps, empty: boolean, dialogOpen: boolean): Promise<ActionResult<OkResponse>> {

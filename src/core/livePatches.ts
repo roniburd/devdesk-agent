@@ -8,9 +8,9 @@ import { STATE_INFO } from './sessionStates';
  */
 
 /**
- * `card` with what a newer hook record of its session says (state, detail, prompt, turn times), or `card` itself when
- * the record is not newer or the card does not show a running session's record. Insights are applied after this
- * (`withInsights`), keyed by turn, so nothing they said needs undoing here.
+ * `card` with what a newer hook record of its session says (state, detail, prompt, turn times, permission mode), or
+ * `card` itself when the record is not newer or the card does not show a running session's record. Insights are applied
+ * after this (`withInsights`), keyed by turn, so nothing they said needs undoing here.
  */
 export function withRecord(card: SessionCard, record: HookRecord): SessionCard {
   if (card.sessionId !== record.sessionId || !STATE_INFO[card.state].fromRecord) return card;
@@ -29,6 +29,9 @@ export function withRecord(card: SessionCard, record: HookRecord): SessionCard {
   delete next.turnEndedAt;
   if (record.turnStartedAt !== undefined) next.turnStartedAt = record.turnStartedAt;
   if (record.turnEndedAt !== undefined) next.turnEndedAt = record.turnEndedAt;
+  // The recorder keeps the mode until a session boundary, so a record without one means none is known.
+  if (record.permissionMode) next.permissionMode = record.permissionMode;
+  else delete next.permissionMode;
   return next;
 }
 

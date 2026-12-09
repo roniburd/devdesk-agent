@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir, hostname, tmpdir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
+import { answersDir, cleanupAnswers, ensureAnswersDir } from '../core/answerFiles';
 import { listClaude } from '../core/cliList';
 import { listProcesses } from '../core/processes';
 import { programStatusDirIn, readCardProgramStatus } from '../core/programStatus';
@@ -25,6 +26,8 @@ import { timerLag } from '../core/web/timings';
 /** How often the daemon checks its event loop, and the delay it logs. */
 const LOOP_CHECK_MS = 1000;
 const LOOP_BLOCKED_MS = 500;
+/** How often the daemon removes the answer files no one needs any more (`cleanupAnswers`), after once at start. */
+const ANSWERS_CLEANUP_MS = 3_600_000;
 import { runTunnel } from './tunnel';
 
 /**
@@ -75,6 +78,9 @@ async function main(): Promise<void> {
     return recentProjects(parseProjects(text), Date.now(), maxAgeMs, existsSync).map((e) => e.root);
   };
   const snapshot = new SessionSnapshot(config, { tmux: runner, listProcesses, alive: processAlive, recordedRoots });
+  // The answers folder coordinates answers with other daemons and the Claude Board; one that is not safe goes unused.
+  const answers = (await ensureAnswersDir(config.stateDir)) ? answersDir(config.stateDir) : undefined;
+  if (!answers) log(`${answersDir(config.stateDir)} is not a private folder of this user: answers are not coordinated with other windows`);
   let tunnelHost = '';
   const accessKeys = config.auth === 'cloudflare' && config.cloudflare.team ? new AccessKeyCache(config.cloudflare.team, log) : undefined;
   void accessKeys?.refresh(true);
@@ -87,6 +93,10 @@ async function main(): Promise<void> {
       tmpDir: tmpdir(),
       settleMs: config.pasteSettleMs,
       programStatus: (card) => readCardProgramStatus(programStatusDirIn(config.stateDir), card, processAlive),
+      ...(answers ? { answersDir: answers } : {}),
+      // Answers go through the answer hook only with a safe answers folder, as the hook then waits for this daemon.
+      hookAnswers: config.hookAnswers && !!answers,
+      log,
       // Plan files are read only from these directories' plans folders (and the session's own).
       claudeDirs: [config.claude.configDir, config.claude.ambientConfigDir, ...(config.claude.accounts ?? []).map((a) => a.configDir), join(homedir(), '.claude')].filter(
         (d): d is string => !!d,
@@ -128,6 +138,8 @@ async function main(): Promise<void> {
     startedAt: Date.now(),
     configPath,
     tunnel: config.tunnelCommand ? 'starting' : 'none',
+    // Answer hooks wait for this daemon only when it can coordinate answers (a safe answers folder).
+    ...(config.hookAnswers && answers ? { hookAnswers: true as const } : {}),
   };
   // Writes go one after another, so the file always ends with the newest state.
   let writing = Promise.resolve();
@@ -208,6 +220,14 @@ async function main(): Promise<void> {
     await removeWebState(statePath, process.pid);
     process.exit(0);
   };
+  if (answers) {
+    const cleanup = async () => {
+      const live = new Set((await snapshot.cards().catch(() => [])).flatMap((c) => (c.sessionId ? [c.sessionId] : [])));
+      await cleanupAnswers(answers, Date.now(), live);
+    };
+    void cleanup();
+    setInterval(() => void cleanup(), ANSWERS_CLEANUP_MS).unref();
+  }
   // A blocked event loop delays every request: log it, by a clock that stands still while the machine sleeps.
   let tick = performance.now();
   setInterval(() => {

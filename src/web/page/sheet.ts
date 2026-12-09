@@ -14,8 +14,8 @@ import { h } from './dom';
 import { renderMarkdown } from './markdown';
 
 export interface SheetHandlers {
-  /** Sends the answer; resolves once it is done (true) or refused (false). */
-  answer(req: AnswerRequest): Promise<boolean>;
+  /** Sends the answer; resolves once it is done (true), refused (false), or answered first elsewhere (`answered`). */
+  answer(req: AnswerRequest): Promise<boolean | 'answered'>;
   /** Presses a key (Esc, to skip or cancel). */
   key(k: WebKey): void;
 }
@@ -72,7 +72,8 @@ export const CONFIRM_MS = 3000;
 function tapOrConfirm(el: HTMLElement, b: HTMLElement, o: SheetOption, req: AnswerRequest, hd: SheetHandlers): void {
   const armedNow = b.classList.contains('armed');
   for (const other of el.querySelectorAll<HTMLElement>('.sheet-tap.armed')) disarmRow(other);
-  if (!o.confirm || armedNow) return void sendTapped(el, b, req, hd);
+  if (!o.confirm) return void sendTapped(el, b, req, hd);
+  if (armedNow) return void sendTapped(el, b, { ...req, confirmed: true }, hd);
   b.classList.add('armed');
   b.querySelector('.sheet-text')?.append(h('small', { class: 'sheet-confirm', text: 'Tap again to confirm', attrs: { role: 'status' } }));
   b.dataset.armTimer = String(window.setTimeout(() => disarmRow(b), CONFIRM_MS));
@@ -90,7 +91,8 @@ const SENT_HOLD_MS = 5000;
 
 /**
  * Sends `req` for tapped row `b`: it says "Sending…" and every other control is off until the answer is refused (then
- * they come back) or the sheet is replaced (an answer that went closes the dialog).
+ * they come back) or the sheet is replaced (an answer that went closes the dialog). Answered first elsewhere, the row
+ * says so and the controls stay off.
  */
 async function sendTapped(el: HTMLElement, b: HTMLElement, req: AnswerRequest, hd: SheetHandlers): Promise<void> {
   if (el.classList.contains('sheet-busy')) return;
@@ -111,7 +113,11 @@ async function sendTapped(el: HTMLElement, b: HTMLElement, req: AnswerRequest, h
     note.remove();
   };
   const ok = await hd.answer(req);
-  if (ok) window.setTimeout(restore, SENT_HOLD_MS);
+  if (ok === 'answered') {
+    note.textContent = 'Answered elsewhere';
+    b.classList.remove('sending');
+    b.removeAttribute('aria-busy');
+  } else if (ok) window.setTimeout(restore, SENT_HOLD_MS);
   else restore();
 }
 
@@ -169,6 +175,8 @@ function questionSheet(s: Extract<AnswerSheet, { kind: 'question' }>, hd: SheetH
   const body = h('div', { class: 'sheet-body' });
   const primary = button('', 'primary sheet-primary', () => void go());
   const chat = button('Chat about it', 'ghost sheet-chat', () => void send({ kind: 'chat', tool: s.tool, sheet: s.key }));
+  // Claude Code 2.1.339 and later offer no "Chat about this".
+  chat.hidden = !!s.noChat;
   const skip = button('Skip', 'ghost sheet-skip', () => hd.key('Escape'), 'Skip the questions (Esc)');
   const el = h('div', { class: 'sheet', attrs: { role: 'group', 'aria-label': 'Answer Claude' } }, h('div', { class: 'sheet-grab', attrs: { 'aria-hidden': 'true' } }), tabs, title, hint, body, actions(chat, skip, primary));
 

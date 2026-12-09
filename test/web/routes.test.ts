@@ -19,6 +19,8 @@ describe('parseRoute', () => {
     ['POST', '/api/sessions/abc-123/resume', { kind: 'resume', id: 'abc-123' }],
     ['POST', '/api/sessions/abc-123/end', { kind: 'end', id: 'abc-123' }],
     ['POST', '/api/sessions/abc-123/read', { kind: 'read', id: 'abc-123' }],
+    ['GET', '/api/sessions/abc-123/events', { kind: 'detailEvents', id: 'abc-123' }],
+    ['GET', '/api/sessions/abc-123/events?last=x.1.2', { kind: 'detailEvents', id: 'abc-123' }],
   ])('%s %s', (method, path, route) => {
     expect(parseRoute(method, path)).toEqual(route);
   });
@@ -58,6 +60,7 @@ describe('parseRoute', () => {
     ['DELETE', '/api/sessions'],
     ['PUT', '/api/sessions'],
     ['POST', '/api/events'],
+    ['POST', '/api/sessions/abc-123/events'],
     ['POST', '/api/folders'],
     ['POST', '/api/sessions/abc'],
     ['GET', '/api/sessions/abc/send'],
@@ -77,6 +80,7 @@ describe('parseRoute', () => {
     expect(isMutating({ kind: 'start' })).toBe(true);
     expect(isMutating({ kind: 'cards' })).toBe(false);
     expect(isMutating({ kind: 'detail', id: 'a' })).toBe(false);
+    expect(isMutating({ kind: 'detailEvents', id: 'a' })).toBe(false);
     expect(isMutating({ kind: 'page', asset: 'html' })).toBe(false);
   });
 
@@ -193,5 +197,37 @@ describe('end and read', () => {
     expect(parseReadBody({ at: 17 })).toEqual({ at: 17 });
     expect(parseReadBody({ at: 'soon' })).toMatchObject({ status: 400 });
     expect(parseReadBody([])).toMatchObject({ status: 400 });
+  });
+});
+
+describe('request ids and confirmed', () => {
+  const ids = { clientId: 'tab_0123456789abcdef', msgId: 'm1a2b3c4d5' };
+  it('keeps a tab id and a request id on sends, keys and answers, and the second tap of a risky choice', () => {
+    expect(parseSendBody({ text: 'hi', ...ids })).toEqual({ text: 'hi', ...ids });
+    expect(parseKeyBody({ key: 'Enter', ...ids })).toEqual({ key: 'Enter', ...ids });
+    expect(parseKeyBody({ key: 'Up', tray: true, clientId: ids.clientId })).toEqual({ key: 'Up', tray: true, clientId: ids.clientId });
+    expect(parseAnswerBody({ kind: 'dialog', choice: 1, label: 'Yes, always', sheet: 'd:t1:x', confirmed: true, ...ids })).toEqual({
+      kind: 'dialog',
+      choice: 1,
+      label: 'Yes, always',
+      sheet: 'd:t1:x',
+      confirmed: true,
+      ...ids,
+    });
+    expect(parseAnswerBody({ kind: 'chat', tool: 'toolu_1', sheet: 'q:1', msgId: ids.msgId })).toEqual({ kind: 'chat', tool: 'toolu_1', sheet: 'q:1', msgId: ids.msgId });
+  });
+
+  it('still takes requests without them, as a page loaded before them sends', () => {
+    expect(parseSendBody({ text: 'hi' })).toEqual({ text: 'hi' });
+    expect(parseAnswerBody({ kind: 'dialog', choice: 0, label: 'Yes', sheet: 'd::x' })).toEqual({ kind: 'dialog', choice: 0, label: 'Yes', sheet: 'd::x' });
+  });
+
+  it('refuses (400) ids that are too short, too long or have other characters, and a confirmed that is not true', () => {
+    for (const bad of ['short', 'x'.repeat(65), 'has space1', 'dots.are.no', 7, null]) {
+      expect(parseSendBody({ text: 'hi', clientId: bad })).toMatchObject({ status: 400 });
+      expect(parseKeyBody({ key: 'Enter', msgId: bad })).toMatchObject({ status: 400 });
+      expect(parseAnswerBody({ kind: 'dialog', choice: 0, label: 'Yes', sheet: 'd::x', clientId: bad })).toMatchObject({ status: 400 });
+    }
+    for (const confirmed of [false, 'yes', 1]) expect(parseAnswerBody({ kind: 'dialog', choice: 0, label: 'Yes', sheet: 'd::x', confirmed })).toMatchObject({ status: 400 });
   });
 });

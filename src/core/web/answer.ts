@@ -1,5 +1,5 @@
 import { cursorAt, describeDialog, type ScreenDialog, sameText } from './dialogScreen';
-import { askQuestions, feedbackChoice, type PendingTool, screenHash, screenShowsQuestions } from './answerSheet';
+import { askQuestions, chatRow, feedbackChoice, type PendingTool, screenHash, screenShowsQuestions } from './answerSheet';
 import type { AnswerRequest, QuestionAnswer, SheetQuestion } from './types';
 
 /**
@@ -19,6 +19,21 @@ import type { AnswerRequest, QuestionAnswer, SheetQuestion } from './types';
  * - Plan approval and permission prompts: a digit picks its row at once. The plan's "Tell Claude what to change" is a
  *   text row (its digit puts the cursor there; Enter sends the text).
  * - Rows without numbers (the folder-trust dialog): ↑/↓, then Enter.
+ *
+ * Claude Code 2.1.339 draws AskUserQuestion anew (checked in 2.1.340 in a terminal, with one single-choice question,
+ * one multi-select question, two, three and four questions, and a pane narrow enough to wrap the tab bar). The keys
+ * do the same; what changed is the screen (see dialogScreen.ts):
+ * - The tab bar is `Ask  Size ✔   Toppings   Submit` (the tab shown in reverse video), one question alone `Ask · Pet`.
+ * - The text row is `Type something else` (a checkbox row on a multi-select), and there is no "Chat about this":
+ *   a chat request is refused, and the page offers none (`noChat` on the sheet).
+ * - A multi-select's Next/Submit row is under its text row, after the last numbered row: `Next` on every question
+ *   of several, `Submit` on one alone, which then sends at once (no review).
+ * - A single-choice question's digit picks its row and goes to the next tab (one question alone: sends at once); its
+ *   text row's digit puts the cursor there, text pasted shows in place of the label, Enter takes it and goes on. ←/→
+ *   on the text row do not change tabs. A multi-select's digit toggles its row, the cursor stays (also the text
+ *   row's checkbox); text pasted on its text row checks it.
+ * - The review lists `Size:   Large` (`Not answered` for one skipped), then `1. Submit answers`, `2. Cancel`; ← from
+ *   it goes back to the last question, and `1` sends the answers.
  */
 
 /** The pane as the driver sees it after a key: the dialog on it, or none (Claude's prompt shows, or Claude exited). */
@@ -152,6 +167,8 @@ const firstWords = (text: string) => squash(text).slice(0, 24);
 const changedFrom = (before: ScreenDialog) => (s: AnswerScreen) =>
   s.closed || !s.dialog || s.dialog.head.join('\n') !== before.head.join('\n') || s.dialog.options.map((o) => o.label).join('\n') !== before.options.map((o) => o.label).join('\n');
 
+const NO_CHAT = 'This Claude Code offers no "Chat about this", so nothing was sent.';
+
 /** The index of the question the screen shows (-1 on the review, or none). */
 const questionShown = (d: ScreenDialog | undefined, qs: readonly SheetQuestion[]) =>
   d?.question === undefined || d.review ? -1 : qs.findIndex((q) => sameText(q.question, d.question!));
@@ -252,9 +269,12 @@ export async function driveAnswer(req: AnswerRequest, pending: readonly PendingT
       const qs = tool && askQuestions(tool.input);
       if (!qs) return { ok: false, error: 'Claude is no longer waiting for these answers, so nothing was sent.' };
       if (req.kind === 'chat') {
+        // 2.1.339's layout has no "Chat about this" on any tab or on the review: refuse at once, not after waiting for a question.
+        if (s.dialog.tabStyle === 'ask') return { ok: false, error: NO_CHAT };
         await run.until((x) => !!x.dialog && screenShowsQuestions(x.dialog, qs) && questionShown(x.dialog, qs) >= 0, "Claude's questions");
         const d = run.dialog("Claude's questions");
-        const chat = d.options.findIndex((x) => /^chat about/i.test(x.label));
+        if (d.tabStyle === 'ask') return { ok: false, error: NO_CHAT };
+        const chat = chatRow(d, qs[questionShown(d, qs)].options.length);
         if (chat < 1) run.stop('"Chat about this"');
         await chooseRow(run, chat, d.options[chat].label, undefined, chat - 1);
         return { ok: true };

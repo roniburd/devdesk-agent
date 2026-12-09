@@ -148,6 +148,11 @@ export function sessionsStateDir(): string {
   return pathSetting('sessions.stateDir', () => join(homedir(), '.claude', 'devdesk', 'state'));
 }
 
+/** Where web access and the Claude Board agree on who answers or types in a session (`<sessionsStateDir()>/answers`). */
+export function answersDir(): string {
+  return join(sessionsStateDir(), 'answers');
+}
+
 /** Claude Code's own config directory, whatever the account: `$CLAUDE_CONFIG_DIR` (VS Code's), else `~/.claude`. */
 export function ambientClaudeConfigDir(): string {
   return process.env.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), '.claude');
@@ -975,6 +980,7 @@ function webSettings(): WebSettings {
     publicHost: c.get('web.publicHost'),
     tunnelCommand: c.get('web.tunnelCommand'),
     pollMs: c.get('web.pollMs'),
+    hookAnswers: c.get('web.hookAnswers'),
     tunnelName: c.get('web.tunnelName'),
     tunnel: c.get('web.tunnel'),
     cloudflareTeam: c.get('web.cloudflare.team'),

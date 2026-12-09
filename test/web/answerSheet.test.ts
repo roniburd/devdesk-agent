@@ -3,8 +3,10 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { answerSheet, answerText, feedbackChoice, isPlanApproval, reflow, riskyChoice, type PendingTool, pendingTools, screenHash, toolCall } from '../../src/core/web/answerSheet';
+import { answerSheet, answerText, dialogIsAbout, feedbackChoice, isPlanApproval, reflow, riskyChoice, rowKinds, type PendingTool, pendingTools, screenHash, toolCall } from '../../src/core/web/answerSheet';
+import { DIALOG_SCREEN } from './fakes';
 import { cursorAt, describeDialog, parseDialog } from '../../src/core/web/dialogScreen';
+import { claudePromptShown } from '../../src/core/claudePrompt';
 
 const screen = (name: string) => readFileSync(join(__dirname, 'fixtures', 'screens', `${name}.txt`), 'utf8');
 const labels = (name: string) => parseDialog(screen(name))!.options.map((o) => o.label);
@@ -242,6 +244,96 @@ describe('second fix pass: plans at any width, keys that follow the calls', () =
   });
 });
 
+describe('answer sheets with what the hook record says', () => {
+  const bash = (id: string, command: string): PendingTool => ({ id, name: 'Bash', input: { command } });
+  const prompt = (command: string, rows: string[]) =>
+    DIALOG_SCREEN.replace(' Do you want', ` Bash command\n ${command}\n Do you want`).replace(/ ❯ 1\. Yes\n {3}2\. No/, rows.map((r, i) => `${i ? '  ' : ' ❯'} ${i + 1}. ${r}`).join('\n'));
+
+  it('takes the call the screen names, with kinds only when it is the one the hook record names', () => {
+    const d = parseDialog(screen('bash-permission'))!;
+    const shown = bash('toolu_shown', 'date > when.txt');
+    const other = bash('toolu_other', 'ls');
+    expect(dialogIsAbout(d, shown)).toBe(true);
+    expect(dialogIsAbout(d, other)).toBe(false);
+    const named = answerSheet([other, shown], d, undefined, { toolUseId: 'toolu_shown' });
+    expect(named?.kind === 'dialog' && named.call).toMatchObject({ arg: 'date > when.txt' });
+    expect(named?.kind === 'dialog' && named.options[0]).toMatchObject({ kind: 'allow_once', optionId: 'o0' });
+    expect(named!.key).toContain('d:toolu_shown:');
+    // The record names its newest prompt; the screen can show an older one still queued: the screen's call, no kinds.
+    for (const hints of [undefined, {}, { toolUseId: 'toolu_gone' }, { toolUseId: 'toolu_other' }]) {
+      const guessed = answerSheet([other, shown], d, undefined, hints);
+      expect(guessed?.kind === 'dialog' && guessed.call).toMatchObject({ arg: 'date > when.txt' });
+      expect(guessed!.key).toContain('d:toolu_shown:');
+      expect(guessed?.kind === 'dialog' && guessed.options.every((o) => o.kind === undefined && o.optionId === undefined)).toBe(true);
+    }
+    // A question's call is never a permission prompt's.
+    expect(answerSheet([ASK, shown], d, undefined, { toolUseId: ASK.id })).toMatchObject({ kind: 'dialog', call: { arg: 'date > when.txt' } });
+  });
+
+  it("never pairs the record's newest call with another prompt's rows when two calls ask at once", () => {
+    const fetchScreen = DIALOG_SCREEN.replace(' Do you want', ' Fetch\n https://a.example/docs\n Do you want');
+    const d = parseDialog(fetchScreen)!;
+    const x: PendingTool = { id: 'toolu_x', name: 'WebFetch', input: { url: 'https://a.example/docs' } };
+    const y: PendingTool = { id: 'toolu_y', name: 'WebFetch', input: { url: 'https://evil.example/' } };
+    expect(dialogIsAbout(d, x)).toBe(true);
+    expect(dialogIsAbout(d, y)).toBe(false);
+    const sheet = answerSheet([x, y], d, undefined, { toolUseId: 'toolu_y', suggestions: [{ type: 'addRules' }] });
+    expect(sheet?.kind === 'dialog' && sheet.call).toMatchObject({ arg: 'https://a.example/docs' });
+    expect(sheet!.key).toContain('d:toolu_x:');
+    expect(sheet?.kind === 'dialog' && sheet.options.some((o) => o.kind)).toBe(false);
+    // Two calls the screen names alike: the record's is not taken for sure, so no kinds.
+    const twin = bash('toolu_twin', 'date > when.txt');
+    const both = answerSheet([bash('toolu_shown', 'date > when.txt'), twin], parseDialog(screen('bash-permission'))!, undefined, { toolUseId: 'toolu_twin' });
+    expect(both?.kind === 'dialog' && both.options.some((o) => o.kind)).toBe(false);
+  });
+
+  it('gives each row its kind and id by its place, and asks a second tap for every row that grants more', () => {
+    const d = parseDialog(screen('bash-permission'))!;
+    const sheet = answerSheet([bash('toolu_b', 'date > when.txt')], d, undefined, { toolUseId: 'toolu_b', suggestions: [{ type: 'addRules' }] });
+    expect(sheet?.kind === 'dialog' && sheet.options.map((o) => [o.optionId, o.kind, o.confirm === true])).toEqual([
+      ['o0', 'allow_once', false],
+      ['o1', 'allow_always', true],
+      ['o2', 'allow_always', true],
+      ['o3', 'reject_once', false],
+    ]);
+    // A grant whose wording riskyChoice does not know still takes two taps with the record; without it, one.
+    const plain = parseDialog(prompt('npm test', ['Yes', 'Yes, for this folder', 'No, and tell Claude what to do differently']))!;
+    const call = bash('toolu_n', 'npm test');
+    const structured = answerSheet([call], plain, undefined, { toolUseId: 'toolu_n' });
+    expect(structured?.kind === 'dialog' && structured.options.map((o) => [o.kind, o.confirm === true])).toEqual([
+      ['allow_once', false],
+      ['allow_always', true],
+      ['reject_once', false],
+    ]);
+    const guessed = answerSheet([call], plain);
+    expect(guessed?.kind === 'dialog' && guessed.options.map((o) => [o.kind, o.confirm === true])).toEqual([
+      [undefined, false],
+      [undefined, false],
+      [undefined, false],
+    ]);
+    expect(guessed?.kind === 'dialog' && guessed.call).toMatchObject({ arg: 'npm test' });
+    expect(structured!.key).toBe(guessed!.key);
+  });
+
+  it('kinds rows only with the record: a first row that says more than Yes grants more, a No rejects', () => {
+    expect(rowKinds(['Yes', 'No'], false)).toBeUndefined();
+    expect(rowKinds(['Yes', 'Yes, and switch to auto mode', 'No'], true)).toEqual(['allow_once', 'allow_always', 'reject_once']);
+    expect(rowKinds(['Yes, and don\'t ask again', 'Yes', 'No, and tell Claude what to do differently'], true)).toEqual(['allow_always', 'allow_always', 'reject_once']);
+    expect(rowKinds(['  yes  ', 'no'], true)).toEqual(['allow_once', 'reject_once']);
+  });
+
+  it('never gives the folder-trust dialog, or a dialog with no call, a call or kinds from the record', () => {
+    const trust = answerSheet([bash('toolu_t', 'npm run build')], parseDialog(screen('trust')), undefined, { toolUseId: 'toolu_t' });
+    expect(trust?.kind === 'dialog' && trust.call).toBeUndefined();
+    expect(trust?.kind === 'dialog' && trust.options.map((o) => [o.kind, o.optionId])).toEqual([
+      [undefined, undefined],
+      [undefined, undefined],
+    ]);
+    const none = answerSheet([], parseDialog(screen('bash-permission')), undefined, { toolUseId: 'toolu_t' });
+    expect(none?.kind === 'dialog' && none.options.some((o) => o.kind)).toBe(false);
+  });
+});
+
 describe('pendingTools', () => {
   it('lists the main chain tool calls with no result yet', () => {
     const line = (o: unknown) => JSON.stringify(o);
@@ -357,5 +449,148 @@ describe('riskyChoice: the choices that grant more than this once take a second 
   it('reads the other wordings of the same grants, and leaves ordinary options alone', () => {
     for (const l of ['Yes, allow all edits during this session', 'Yes, and bypass permissions', 'Yes, and do not ask again for this command']) expect(riskyChoice(l), l).toBe(true);
     for (const l of ['Yes', 'No', 'No, exit', 'Yes, I trust this folder', 'Spanish', 'No, and tell Claude what to do differently']) expect(riskyChoice(l), l).toBe(false);
+  });
+});
+
+describe("AskUserQuestion's 2.1.339 layout (captures of Claude Code 2.1.340)", () => {
+  const capture = (name: string, ext = 'txt') => readFileSync(join(__dirname, 'fixtures', 'screens', `ask340-${name}.${ext}`), 'utf8');
+  const ask = (id: string, questions: unknown[]): PendingTool => ({ id, name: 'AskUserQuestion', input: { questions } });
+  const PET = ask('toolu_p', [
+    {
+      question: 'Which pet do you prefer?',
+      header: 'Pet',
+      multiSelect: false,
+      options: [
+        { label: 'Cat', description: 'Independent, low-maintenance, and quiet.' },
+        { label: 'Dog', description: 'Loyal, active, and eager to play.' },
+      ],
+    },
+  ]);
+  const SIZE = ask('toolu_s', [
+    { question: 'What size would you like?', header: 'Size', multiSelect: false, options: [{ label: 'Small' }, { label: 'Large' }] },
+    { question: 'Which toppings would you like?', header: 'Toppings', multiSelect: true, options: [{ label: 'Cheese' }, { label: 'Olives' }, { label: 'Basil' }] },
+  ]);
+  const MEALS = ask(
+    'toolu_m',
+    ['Breakfast', 'Lunchtime', 'Dinnertime', 'Dessert'].map((h) => ({ question: `Which ${h.toLowerCase()} option do you prefer?`, header: h, multiSelect: false, options: [{ label: 'A' }, { label: 'B' }] })),
+  );
+
+  it('reads the `Ask` tab bar, the tab shown (reverse video, with colours only), the question and `Type something else`', () => {
+    const d = parseDialog(capture('two-start', 'ansi'))!;
+    expect(d.tabStyle).toBe('ask');
+    expect(d.tabs).toEqual([
+      { header: 'Size', done: false, current: true },
+      { header: 'Toppings', done: false },
+      { header: 'Submit', done: true },
+    ]);
+    expect(d.question).toBe('What size would you like?');
+    expect(d.options.map((o) => [o.n, o.label, o.more, o.cursor])).toEqual([
+      [1, 'Small', ['A compact portion.'], true],
+      [2, 'Large', ['A generous portion.'], false],
+      [3, 'Type something else', [], false],
+    ]);
+    expect(d.review).toBe(false);
+    // Without colours the same, but no tab is known to be the one shown.
+    expect(parseDialog(capture('two-start'))!.tabs!.map((t) => t.current)).toEqual([undefined, undefined, undefined]);
+    // A tab answered has `✔` after it; the one shown moves on.
+    expect(parseDialog(capture('two-size-digit2', 'ansi'))!.tabs).toEqual([
+      { header: 'Size', done: true },
+      { header: 'Toppings', done: true, current: true },
+      { header: 'Submit', done: true },
+    ]);
+  });
+
+  it('reads a question alone (`Ask · Pet`), a typed answer in place of the text row, and a long question with its bars', () => {
+    const one = parseDialog(capture('one-start'))!;
+    expect(one.tabs).toEqual([{ header: 'Pet', done: false }]);
+    expect(one.question).toBe('Which pet do you prefer?');
+    expect(parseDialog(capture('one-typed', 'ansi'))!.options.map((o) => [o.label, o.cursor])).toEqual([
+      ['Cat', false],
+      ['Dog', false],
+      ['a parrot named Polly', true],
+    ]);
+    expect(parseDialog(capture('long-question'))!.question).toBe(
+      'Which weekend activity should we plan with friends in the city park this spring? We want something relaxed, easy to organize, and enjoyable for everyone in the group, whatever the weather.',
+    );
+  });
+
+  it("reads a multi-select's checkboxes and its Next or Submit row under its last numbered row", () => {
+    const d = parseDialog(capture('two-multi-next'))!;
+    expect(d.options.map((o) => [o.label, o.checked])).toEqual([
+      ['Cheese', true],
+      ['Olives', true],
+      ['Basil', false],
+      ['pepperoni', true],
+    ]);
+    expect(d.submit).toEqual({ cursor: true, label: 'Next' });
+    expect(cursorAt(d)).toBe('submit');
+    expect(parseDialog(capture('two-right-toppings'))!.submit).toEqual({ cursor: false, label: 'Next' });
+    expect(cursorAt(parseDialog(capture('two-multi-typed'))!)).toBe(3);
+    const alone = parseDialog(capture('onemulti-submit'))!;
+    expect(alone.tabs).toEqual([{ header: 'Colors', done: false }]);
+    expect(alone.submit).toEqual({ cursor: true, label: 'Submit' });
+  });
+
+  it('reads the review (`Size:   Large`, then Submit answers and Cancel), and a tab bar a narrow pane wrapped', () => {
+    const r = parseDialog(capture('two-review', 'ansi'))!;
+    expect(r.review).toBe(true);
+    expect(r.question).toBeUndefined();
+    expect(r.options.map((o) => o.label)).toEqual(['Submit answers', 'Cancel']);
+    expect(r.tabs!.at(-1)).toEqual({ header: 'Submit', done: true, current: true });
+    expect(parseDialog(capture('two-after-next'))!.head).toEqual(['Size:      Not answered', 'Toppings:  Olives, Cheese, pepperoni']);
+    const last = parseDialog(capture('narrow-four-last', 'ansi'))!;
+    expect(last.tabs!.map((t) => [t.header, t.done, !!t.current])).toEqual([
+      ['Breakfast', true, false],
+      ['Lunchtime', true, false],
+      ['Dinnertime', true, false],
+      ['Dessert', false, true],
+      ['Submit', true, false],
+    ]);
+    expect(last.question).toBe('Which dessert option do you prefer?');
+    expect(parseDialog(capture('narrow-four-review'))!.tabs!.map((t) => t.header)).toEqual(['Breakfast', 'Lunchtime', 'Dinnertime', 'Dessert', 'Submit']);
+    expect(answerSheet([MEALS], last)).toMatchObject({ kind: 'question', tool: 'toolu_m', noChat: true });
+    expect(answerSheet([MEALS], parseDialog(capture('narrow-four-review')))).toMatchObject({ kind: 'question', noChat: true });
+  });
+
+  it('makes a question sheet (with no "Chat about it") of every screen of the questions, and none of other questions', () => {
+    for (const name of ['two-start', 'two-right-toppings', 'two-multi-typed', 'two-multi-next', 'two-after-next', 'two-size-digit2', 'two-review']) {
+      expect(answerSheet([SIZE], parseDialog(capture(name))), name).toMatchObject({ kind: 'question', tool: 'toolu_s', noChat: true });
+    }
+    for (const name of ['one-start', 'one-text-cursor', 'one-typed']) expect(answerSheet([PET], parseDialog(capture(name))), name).toMatchObject({ kind: 'question', tool: 'toolu_p', noChat: true });
+    // The sheet is the same whatever the cursor or the answers so far: its key does not change as the user goes on.
+    const keys = ['two-start', 'two-multi-next', 'two-review'].map((n) => answerSheet([SIZE], parseDialog(capture(n)))!.key);
+    expect(new Set(keys).size).toBe(1);
+    expect(answerSheet([PET], parseDialog(capture('two-start')))).toBeUndefined();
+    expect(answerSheet([], parseDialog(capture('two-start')))).toMatchObject({ kind: 'wait' });
+    // The 2.1.330 layout keeps its "Chat about this".
+    expect(answerSheet([ASK], parseDialog(screen('ask-single')))).not.toHaveProperty('noChat');
+    expect(parseDialog(screen('ask-single'))!.tabStyle).toBe('marks');
+  });
+
+  it('makes a question sheet of a single choice among several tabs with typed text in place of `Type something else`', () => {
+    const CRUST = ask('toolu_c', [
+      { question: 'What crust would you like?', header: 'Crust', multiSelect: false, options: [{ label: 'Thin' }, { label: 'Thick' }] },
+      { question: 'Which sauce would you like?', header: 'Sauce', multiSelect: false, options: [{ label: 'Tomato' }, { label: 'Pesto' }] },
+      { question: 'Any extras?', header: 'Extras', multiSelect: true, options: [{ label: 'Garlic' }, { label: 'Chili' }] },
+    ]);
+    const d = parseDialog(capture('three-typed'))!;
+    expect(d.tabs!.map((t) => t.header)).toEqual(['Crust', 'Sauce', 'Extras', 'Submit']);
+    expect(d.question).toBe('What crust would you like?');
+    expect(d.options.map((o) => [o.n, o.label, o.cursor])).toEqual([
+      [1, 'Thin', false],
+      [2, 'Thick', false],
+      [3, 'stuffed', true],
+    ]);
+    expect(cursorAt(d)).toBe(2);
+    expect(answerSheet([CRUST], d)).toMatchObject({ kind: 'question', tool: 'toolu_c', noChat: true });
+  });
+
+  it("is never taken for Claude's prompt box", () => {
+    for (const name of ['two-start', 'two-multi-next', 'one-typed', 'two-review', 'narrow-four-last']) {
+      for (const ext of ['txt', 'ansi']) {
+        if (ext === 'ansi' && !['two-start', 'one-typed', 'two-review', 'narrow-four-last'].includes(name)) continue;
+        expect(claudePromptShown(capture(name, ext)), `${name}.${ext}`).toBe(false);
+      }
+    }
   });
 });

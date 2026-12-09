@@ -10,6 +10,7 @@ import { findDescendant, type ProcessTable } from './processes';
 import type { EndedRecord, EndReason } from './ended';
 import type { RegistryEntry } from './sessionInfo';
 import { isRecordState, STATE_INFO } from './sessionStates';
+import { sessionModeOf, type SessionModeId } from './acp';
 
 /**
  * What a waiting session waits on, from the hook record: a question (AskUserQuestion), a plan to review (ExitPlanMode),
@@ -17,6 +18,19 @@ import { isRecordState, STATE_INFO } from './sessionStates';
  */
 export type WaitKind = 'question' | 'plan' | 'permission' | 'elicitation';
 const WAIT_KINDS: ReadonlySet<string> = new Set(['question', 'plan', 'permission', 'elicitation']);
+
+/**
+ * One open wait of a hook record (its `wait`, or an entry of `waitsBelow`): what it waits on and, when the hooks said,
+ * the tool use it is about, the subagent that asked, and the permission updates Claude Code suggested for it.
+ */
+export interface WaitInfo {
+  kind: WaitKind;
+  toolUseId?: string;
+  toolName?: string;
+  agentId?: string;
+  /** The PermissionRequest's `permission_suggestions`, as the hook passed them on (at most 8). */
+  suggestions?: unknown[];
+}
 
 /**
  * How a turn ended when its transcript, not a hook, says so (see `withTranscriptEnd`): Esc interrupted it, or the
@@ -50,6 +64,12 @@ export interface HookRecord {
   detail: string;
   /** What a waiting session waits on (the record's `wait.kind`); missing from older hook scripts, whose detail tells. */
   waitKind?: WaitKind;
+  /** The wait itself, with what the hooks said about it; missing from older hook scripts, and when not waiting. */
+  wait?: WaitInfo;
+  /** The waits still open under `wait` (a subagent's prompt over its parent's, for example), oldest first. */
+  waitsBelow?: WaitInfo[];
+  /** The permission mode Claude Code reported in its last hook event; missing from older hook scripts. */
+  permissionMode?: SessionModeId;
   /**
    * What error ended a blocked turn (StopFailure's kind: `rate_limit`, `overloaded_error`, `unknown`, ...); missing from
    * older hook scripts, whose detail tells.
@@ -94,6 +114,16 @@ export interface SessionCard {
   detail: string;
   /** What a waiting session waits on, when its hook record says (see `HookRecord.waitKind`; read it with `waitKindOf`). */
   waitKind?: WaitKind;
+  /**
+   * The tool use a waiting session waits on, its tool, the subagent that asks (none for the main thread), and the
+   * permission updates Claude Code suggested (`HookRecord.wait`).
+   */
+  waitToolUseId?: string;
+  waitToolName?: string;
+  waitAgentId?: string;
+  waitSuggestions?: unknown[];
+  /** The permission mode its hook record reports (`HookRecord.permissionMode`). */
+  permissionMode?: SessionModeId;
   /** What error ended a blocked turn, when its hook record says (see `HookRecord.errorKind`; read it with `hitLimit`). */
   errorKind?: string;
   /** How the turn ended, when its transcript says (see `HookRecord.endKind`; read it with `endKindOf`). */
@@ -171,6 +201,25 @@ export function isInjectedPrompt(text: string): boolean {
 
 const optionalString = (v: unknown) => v === undefined || v === null || typeof v === 'string';
 
+/** The ids a hook record names (tool use, tool, subagent): only these characters, so they are safe in a file name or key. */
+const WAIT_ID = /^[A-Za-z0-9_.:-]{1,256}$/;
+const MAX_SUGGESTIONS = 8;
+
+/** `v` as a wait of a hook record, without its malformed fields; undefined when it names no known kind. */
+function parseWait(v: unknown): WaitInfo | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const w = v as Record<string, unknown>;
+  if (typeof w.kind !== 'string' || !WAIT_KINDS.has(w.kind)) return undefined;
+  const wait: WaitInfo = { kind: w.kind as WaitKind };
+  for (const key of ['toolUseId', 'toolName', 'agentId'] as const) {
+    const id = w[key];
+    if (typeof id === 'string' && WAIT_ID.test(id)) wait[key] = id;
+  }
+  const s = w.suggestions;
+  if (Array.isArray(s) && s.length <= MAX_SUGGESTIONS && s.every((x) => !!x && typeof x === 'object' && !Array.isArray(x))) wait.suggestions = s;
+  return wait;
+}
+
 export function parseHookRecord(text: string): HookRecord | undefined {
   const r = parseObject(text);
   if (!r) return undefined;
@@ -199,6 +248,14 @@ export function parseHookRecord(text: string): HookRecord | undefined {
   if (r.asksQuestion === true) record.asksQuestion = true;
   const wait = r.wait as { kind?: unknown } | null | undefined;
   if (r.state === 'waiting' && typeof wait?.kind === 'string' && WAIT_KINDS.has(wait.kind)) record.waitKind = wait.kind as WaitKind;
+  if (r.state === 'waiting') {
+    const top = parseWait(r.wait);
+    if (top) record.wait = top;
+    const below = Array.isArray(r.waitsBelow) ? r.waitsBelow.map(parseWait).filter((w) => w !== undefined) : [];
+    if (below.length) record.waitsBelow = below;
+  }
+  const mode = sessionModeOf(r.permissionMode);
+  if (mode) record.permissionMode = mode;
   if (r.state === 'blocked' && typeof r.errorKind === 'string' && r.errorKind) record.errorKind = r.errorKind;
   if (typeof r.endKind === 'string' && END_KINDS.has(r.endKind)) record.endKind = r.endKind as EndKind;
   if (isFiniteNumber(r.turnStartedAt)) record.turnStartedAt = r.turnStartedAt;
@@ -242,6 +299,10 @@ export function hitLimit(card: Pick<SessionCard, 'errorKind' | 'detail'>): boole
 export function withoutStateKinds(card: SessionCard): SessionCard {
   const next = { ...card };
   delete next.waitKind;
+  delete next.waitToolUseId;
+  delete next.waitToolName;
+  delete next.waitAgentId;
+  delete next.waitSuggestions;
   delete next.errorKind;
   delete next.endKind;
   return next;
@@ -304,9 +365,9 @@ export class TranscriptEnds {
   }
 }
 
-/** `record` without its wait and error kinds, which no longer describe a state its transcript replaced. */
+/** `record` without its waits and error kind, which no longer describe a state its transcript replaced. */
 function withoutKinds(record: HookRecord): HookRecord {
-  const { waitKind: _wait, errorKind: _error, ...rest } = record;
+  const { waitKind: _wait, wait: _info, waitsBelow: _below, errorKind: _error, ...rest } = record;
   return rest;
 }
 
@@ -531,6 +592,7 @@ export function buildSessionCards(
       ...turnTimes(r),
       ...(r.sessionStartedAt !== undefined ? { sessionStartedAt: r.sessionStartedAt } : {}),
       ...(r.subagents ? { subagents: r.subagents } : {}),
+      ...(r.permissionMode ? { permissionMode: r.permissionMode } : {}),
     });
   }
 
@@ -593,10 +655,16 @@ export function buildSessionCards(
   );
 }
 
-/** The record's wait, error and end kinds, for its card. */
-export function stateKinds(r: HookRecord): Pick<SessionCard, 'waitKind' | 'errorKind' | 'endKind'> {
+/** The record's wait (its kind, tool use and suggestions), error and end kinds, for its card. */
+export function stateKinds(
+  r: HookRecord,
+): Pick<SessionCard, 'waitKind' | 'waitToolUseId' | 'waitToolName' | 'waitAgentId' | 'waitSuggestions' | 'errorKind' | 'endKind'> {
   return {
     ...(r.waitKind ? { waitKind: r.waitKind } : {}),
+    ...(r.wait?.toolUseId ? { waitToolUseId: r.wait.toolUseId } : {}),
+    ...(r.wait?.toolName ? { waitToolName: r.wait.toolName } : {}),
+    ...(r.wait?.agentId ? { waitAgentId: r.wait.agentId } : {}),
+    ...(r.wait?.suggestions ? { waitSuggestions: r.wait.suggestions } : {}),
     ...(r.errorKind ? { errorKind: r.errorKind } : {}),
     ...(r.endKind ? { endKind: r.endKind } : {}),
   };

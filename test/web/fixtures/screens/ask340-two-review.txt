@@ -1,0 +1,10 @@
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Size ✔   Toppings ✔   Submit
+
+  Size:      Large
+  Toppings:  Olives, Cheese, pepperoni
+
+  ❯ 1. Submit answers
+    2. Cancel
+
+  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel

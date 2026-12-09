@@ -9,6 +9,7 @@ import type {
   AnswerSheet,
   CardsResponse,
   ComposerResponse,
+  DetailEnd,
   FoldersResponse,
   KeyRequest,
   NewSessionRequest,
@@ -28,7 +29,7 @@ import type {
 } from '../../core/web/types';
 import { workStrip } from '../../core/web/progress';
 import { type ClaudeMode, MODE_NAMES, nextModeRisky } from '../../core/web/claudeMode';
-import { api, type ApiResult } from './api';
+import { api, type ApiResult, clientId, newMsgId } from './api';
 import { afterTap, draft, growRows, keepDraft, keepFocus, trackViewport, unsent } from './composerKit';
 import { h, sentenceCase, sessionHref } from './dom';
 import { TurnList } from './turns';
@@ -45,6 +46,8 @@ const FALLBACK_POLL_MS = 5000;
 /** While polling, how often the page tries the event stream again. */
 const STREAM_RETRY_MS = 30_000;
 const DETAIL_POLL_MS = 2000;
+/** The detail stream (api/sessions/<id>/events) ends idle after this long; the page opens it again if touched since. */
+const DETAIL_IDLE_MS = 10 * 60_000;
 const ENDED_BACK_MS = 2000;
 /** How long a session the daemon cannot find (404) is looked for before the page says it ended or is not there. */
 const LOST_MS = 10_000;
@@ -65,6 +68,8 @@ const feed = {
   listeners: new Set<() => void>(),
 };
 let stream: EventSource | undefined;
+/** The last cards event's id: a stream opened again after polling names it (`?last=`), and gets no repeat. */
+let streamLastId = '';
 let streamErrors = 0;
 let pollTimer: number | undefined;
 let retryTimer: number | undefined;
@@ -101,7 +106,7 @@ function gotCards(r: CardsResponse | undefined): void {
 function openStream(): void {
   if (stream) return;
   if (typeof EventSource === 'undefined') return startPolling();
-  const es = new EventSource('api/events');
+  const es = new EventSource(streamLastId ? `api/events?last=${encodeURIComponent(streamLastId)}` : 'api/events');
   stream = es;
   es.addEventListener('open', () => {
     streamErrors = 0;
@@ -113,6 +118,8 @@ function openStream(): void {
     streamErrors = 0;
     stopPolling();
     feed.link = 'live';
+    const lastId = (e as MessageEvent<string>).lastEventId;
+    if (typeof lastId === 'string') streamLastId = lastId;
     try {
       gotCards(JSON.parse((e as MessageEvent<string>).data) as CardsResponse);
     } catch {
@@ -703,8 +710,12 @@ function sessionView(id: string): View {
   let draftKey = replyDraftKey(card, id);
   let draftLoaded = false;
   let blurTimer: number | undefined;
-  /** Replies Claude Code queued (sent while it worked), until they show in the transcript. */
-  let pending: Array<{ text: string; seen: number; idleSince?: number }> = [];
+  /**
+   * Replies Claude Code queued (sent while it worked), until they show in the transcript: by their `msgId` on a turn
+   * when the daemon matches sends (`pendingSends`), else by counting the user turns with their text (`seen` before).
+   * `confirmed`: the daemon lists it as typed and not in the transcript yet.
+   */
+  let pending: Array<{ text: string; seen: number; idleSince?: number; msgId?: string; confirmed?: boolean }> = [];
   let pendingKey = '';
   const TYPED_NOTE = typedNote('Screen');
   /** Claude's permission mode as the screen last showed it, and a Shift+Tab waiting to say the mode it gave. */
@@ -1068,6 +1079,8 @@ function sessionView(id: string): View {
   /** A sheet whose answer was refused (409): the keys and the Screen tab take over for that question or dialog. */
   let failedSheet = '';
   let failedAt = 0;
+  /** A sheet someone else answered first (409 `answered`): hidden until the screen shows another one. */
+  let answeredSheet = '';
   /** A wait sheet (the tool call not in the transcript yet) and since when it shows. */
   let waiting = { key: '', since: 0 };
   let planShown = false;
@@ -1287,21 +1300,25 @@ function sessionView(id: string): View {
     const now = Date.now();
     const count = (t: string) => d.turns.filter((x) => x.kind === 'user' && norm(x.text) === t).length;
     pending = pending.filter((p) => {
-      if (count(norm(p.text)) > p.seen) return false;
+      const listed = !!p.msgId && !!d.pendingSends?.some((x) => x.msgId === p.msgId);
+      if (p.msgId && d.turns.some((x) => x.msgId === p.msgId)) return false;
+      p.confirmed = listed;
+      // Neither on a turn nor listed (an older daemon, one that just restarted, or a turn matched long ago): by count.
+      if (!listed && count(norm(p.text)) > p.seen) return false;
       if (isWorking) p.idleSince = undefined;
       else p.idleSince ??= now;
       return true;
     });
     // Drawn again only when what it shows changes, so a tap on Retry or Dismiss is not lost to a redraw.
     const stale = (p: (typeof pending)[number]) => p.idleSince !== undefined && now - p.idleSince >= PENDING_IDLE_MS;
-    const key = JSON.stringify(pending.map((p) => [p.text, stale(p)]));
+    const key = JSON.stringify(pending.map((p) => [p.text, stale(p), !!p.confirmed]));
     if (key === pendingKey) return;
     pendingKey = key;
     pendingList.replaceChildren(
       ...pending.map((p) =>
         h(
           'li',
-          { class: 'turn turn-user turn-pending', attrs: { 'data-kind': 'pending', 'aria-label': 'Queued reply' } },
+          { class: 'turn turn-user turn-pending', attrs: { 'data-kind': 'pending', 'aria-label': 'Queued reply', ...(p.confirmed ? { 'data-confirmed': 'true' } : {}) } },
           h('span', { class: 'turn-mark', text: '>', attrs: { 'aria-hidden': 'true' } }),
           h(
             'div',
@@ -1332,11 +1349,12 @@ function sessionView(id: string): View {
   async function retryPending(p: (typeof pending)[number]): Promise<void> {
     dismissPending(p);
     const body: SendRequest = { text: p.text };
-    const r = await queued(() => post<OkResponse>('send', body));
+    const msgId = newMsgId();
+    const r = await queued(() => post<OkResponse>('send', body, msgId));
     if (!r || r.error || disposed) return;
     if (r.data?.queued) {
       const t = norm(p.text);
-      pending.push({ text: p.text, seen: (last?.turns ?? []).filter((x) => x.kind === 'user' && norm(x.text) === t).length });
+      pending.push({ text: p.text, seen: (last?.turns ?? []).filter((x) => x.kind === 'user' && norm(x.text) === t).length, msgId });
       if (last) showPending(last, true);
     }
   }
@@ -1395,7 +1413,10 @@ function sessionView(id: string): View {
     const open = d.prompt.dialog;
     // A refused sheet gives way to the keys until the screen shows something else, or for FAILED_SHEET_MS.
     if (failedSheet && (d.sheet?.key !== failedSheet || Date.now() - failedAt > FAILED_SHEET_MS)) failedSheet = '';
-    let sheet = open && !ended && d.sheet && d.sheet.key !== failedSheet ? d.sheet : undefined;
+    // One answered elsewhere stays hidden while the screen still shows it (the dialog is about to close).
+    if (answeredSheet && d.sheet?.key !== answeredSheet) answeredSheet = '';
+    const hiddenAnswered = !!answeredSheet && d.sheet?.key === answeredSheet;
+    let sheet = open && !ended && d.sheet && d.sheet.key !== failedSheet && !hiddenAnswered ? d.sheet : undefined;
     // Waiting for the tool call: a quiet placeholder (no keys to tap by mistake) for up to SHEET_WAIT_MS, then the keys.
     if (sheet?.kind === 'wait') {
       if (waiting.key !== sheet.key) waiting = { key: sheet.key, since: Date.now() };
@@ -1407,7 +1428,7 @@ function sessionView(id: string): View {
     if (sheetChanged) setSheet(sheet);
     // The Screen tab shows a dialog the sheet cannot answer (not under a finger: once it lifts). A sheet answers on
     // either tab; a plan to approve brings the Transcript tab back, where the plan shows.
-    if (open && !sheet && !card?.starting && (!dialog || sheetChanged)) {
+    if (open && !sheet && !hiddenAnswered && !card?.starting && (!dialog || sheetChanged)) {
       if (fingerDown) screenWanted = true;
       else pick('screen');
     } else if (sheet && sheetChanged && planShown && !fingerDown) pick('transcript');
@@ -1484,13 +1505,21 @@ function sessionView(id: string): View {
     pick(tab);
   }
 
-  /** Sends the sheet's answer; refused (409), its sheet gives way to the keys and the Screen tab, where the user finishes. */
-  async function answer(req: AnswerRequest): Promise<boolean> {
+  /**
+   * Sends the sheet's answer; refused (409), its sheet gives way to the keys and the Screen tab, where the user finishes.
+   * Answered first elsewhere (409 `answered`): a note says so and the sheet goes, without switching tabs.
+   */
+  async function answer(req: AnswerRequest): Promise<boolean | 'answered'> {
     const asked = sheetKey;
     const r = await queued(() => post<OkResponse>('answer', req));
     if (!r || disposed) return false;
     if (!r.error) return true;
     generation++;
+    if (r.code === 'answered') {
+      say(r.error, 'note');
+      answeredSheet = asked;
+      return 'answered';
+    }
     if (sheetKey === asked && dialog) {
       failedSheet = asked;
       failedAt = Date.now();
@@ -1505,6 +1534,8 @@ function sessionView(id: string): View {
     if (ended) return;
     ended = true;
     window.clearTimeout(timer);
+    closeDetailStream();
+    window.clearTimeout(detailRetry);
     reply.hidden = true;
     keys.hidden = true;
     sheetBox.hidden = true;
@@ -1537,6 +1568,8 @@ function sessionView(id: string): View {
     if (ended) return;
     ended = true;
     window.clearTimeout(timer);
+    closeDetailStream();
+    window.clearTimeout(detailRetry);
     reply.hidden = true;
     keys.hidden = true;
     sheetBox.hidden = true;
@@ -1549,20 +1582,26 @@ function sessionView(id: string): View {
     endedBox.hidden = false;
   }
 
+  /** A detail from a load or the detail stream. */
+  function gotDetail(d: SessionDetail): void {
+    lost = false;
+    lostSince = 0;
+    // Asked by its old id (tmux:…): the daemon answered with the session as it is now, under its new id.
+    if (d.card.id !== id) return handOff(d.card.id);
+    if (d.ended) return end();
+    // A failed load's message goes once a load works.
+    if (noticeKind === 'load') say(undefined);
+    showDetail(d);
+  }
+
   async function load(): Promise<void> {
     window.clearTimeout(timer);
     if (disposed || ended) return;
     const r = await api<SessionDetail>('GET', `api/sessions/${encodeURIComponent(id)}`);
     if (disposed || ended) return;
     if (r.data) {
-      lost = false;
-      lostSince = 0;
-      // Asked by its old id (tmux:…): the daemon answered with the session as it is now, under its new id.
-      if (r.data.card.id !== id) return handOff(r.data.card.id);
-      if (r.data.ended) return end();
-      // A failed load's message goes once a load works.
-      if (noticeKind === 'load') say(undefined);
-      showDetail(r.data);
+      gotDetail(r.data);
+      if (disposed || ended) return;
     } else if (r.status === 404) {
       if (follow()) return;
       lost = true;
@@ -1573,10 +1612,107 @@ function sessionView(id: string): View {
       sendButton.disabled = true;
     } else if (r.status === 410) return end();
     else say(r.error, 'load');
-    // Another load (an action's) may have run meanwhile and scheduled its own: keep one poll going.
+    // Another load (an action's) may have run meanwhile and scheduled its own: keep one poll going, while the detail
+    // stream is not live.
     window.clearTimeout(timer);
-    timer = window.setTimeout(() => void load(), DETAIL_POLL_MS);
+    if (!detailLive) timer = window.setTimeout(() => void load(), DETAIL_POLL_MS);
   }
+
+  // The detail stream: while it is live (opened, or sent a detail), the page does not poll. It falls back to polling
+  // after STREAM_ERRORS errors in a row and tries again after STREAM_RETRY_MS; `end busy` and `end not-found` poll too,
+  // and so does `end idle` on a page no one touched within DETAIL_IDLE_MS, until the next touch.
+  let detailStream: EventSource | undefined;
+  let detailLive = false;
+  let detailErrors = 0;
+  let detailRetry: number | undefined;
+  /** The last detail event's id, named when the stream opens again (`?last=`), so it sends no repeat. */
+  let detailLastId = '';
+  /** When the reader last touched the page; an idle stream opens again only for a reader who did within DETAIL_IDLE_MS. */
+  let pageTouchedAt = Date.now();
+  /** The stream ended idle with no one touching the page: the page polls, and the next touch opens the stream again. */
+  let idleClosed = false;
+
+  function closeDetailStream(): void {
+    detailStream?.close();
+    detailStream = undefined;
+    detailLive = false;
+  }
+
+  /** The stream is not live any more: the polling takes over at once. */
+  function toPolling(): void {
+    const was = detailLive;
+    detailLive = false;
+    if (was) void load();
+  }
+
+  function openDetailStream(): void {
+    window.clearTimeout(detailRetry);
+    if (detailStream || disposed || ended || typeof EventSource === 'undefined') return;
+    idleClosed = false;
+    const q = detailLastId ? `?last=${encodeURIComponent(detailLastId)}` : '';
+    const es = new EventSource(`api/sessions/${encodeURIComponent(id)}/events${q}`);
+    detailStream = es;
+    const mine = () => detailStream === es && !disposed && !ended;
+    const live = () => {
+      detailErrors = 0;
+      detailLive = true;
+      window.clearTimeout(timer);
+    };
+    es.addEventListener('open', () => {
+      if (mine()) live();
+    });
+    es.addEventListener('detail', (e) => {
+      if (!mine()) return;
+      live();
+      const m = e as MessageEvent<string>;
+      if (typeof m.lastEventId === 'string' && m.lastEventId) detailLastId = m.lastEventId;
+      let d: SessionDetail | undefined;
+      try {
+        d = JSON.parse(m.data) as SessionDetail;
+      } catch {
+        // A garbled event: the next one replaces it.
+      }
+      if (d?.card) gotDetail(d);
+    });
+    es.addEventListener('end', (e) => {
+      if (!mine()) return;
+      let code: DetailEnd['code'] | undefined;
+      try {
+        code = (JSON.parse((e as MessageEvent<string>).data) as DetailEnd).code;
+      } catch {
+        // No reason given: as busy.
+      }
+      closeDetailStream();
+      if (code === 'ended') return end();
+      if (code === 'idle') {
+        if (Date.now() - pageTouchedAt < DETAIL_IDLE_MS) return openDetailStream();
+        // No one touched the page for a while: the polling keeps a reader who only watches up to date, and the next
+        // touch opens the stream again.
+        idleClosed = true;
+        return void load();
+      }
+      // busy (too many open) or not-found (the load follows the session, or says it is gone).
+      void load();
+      if (code !== 'not-found') detailRetry = window.setTimeout(openDetailStream, STREAM_RETRY_MS);
+    });
+    es.addEventListener('error', () => {
+      if (!mine()) return;
+      detailErrors++;
+      // The browser reconnects on its own unless the stream is closed (a 403 or 404, for one); the polling fills in.
+      if (detailErrors < STREAM_ERRORS && es.readyState !== 2) return toPolling();
+      closeDetailStream();
+      void load();
+      detailRetry = window.setTimeout(openDetailStream, STREAM_RETRY_MS);
+    });
+  }
+
+  const onPageTouch = () => {
+    pageTouchedAt = Date.now();
+    if (!idleClosed) return;
+    openDetailStream();
+    void load();
+  };
+  for (const t of ['pointerdown', 'keydown', 'touchstart'] as const) window.addEventListener(t, onPageTouch, { passive: true });
 
   // Sends and keys go one at a time, in the order they were tapped (a tap while one is under way waits for it). A key
   // that fails drops the keys queued after it: they were meant for a dialog that is no longer as it was.
@@ -1589,9 +1725,13 @@ function sessionView(id: string): View {
     return next;
   }
 
-  async function post<T>(path: string, body: unknown): Promise<ApiResult<T> | undefined> {
+  /**
+   * Every answer, key and reply names this tab and itself (`RequestIds`), so a retry is never done twice. Afterwards the
+   * detail is read again, unless the detail stream is live (the daemon reads it at once after an action).
+   */
+  async function post<T>(path: 'answer' | 'key' | 'send', body: object, msgId = newMsgId()): Promise<ApiResult<T> | undefined> {
     quietUntil = Date.now() + OWN_ACTION_QUIET_MS;
-    const r = await api<T>('POST', `api/sessions/${encodeURIComponent(id)}/${path}`, body);
+    const r = await api<T>('POST', `api/sessions/${encodeURIComponent(id)}/${path}`, { ...body, clientId: clientId(), msgId });
     quietUntil = Date.now() + OWN_ACTION_QUIET_MS;
     // Gone meanwhile (another page opened): the caller still learns whether it went, for the draft.
     if (disposed) return r;
@@ -1601,7 +1741,7 @@ function sessionView(id: string): View {
     }
     if (r.error) say(r.error, 'action');
     else if (noticeKind === 'action' || noticeKind === 'load' || (noticeKind === 'typed' && path === 'key')) say(undefined);
-    void load();
+    if (!detailLive) void load();
     return r;
   }
 
@@ -1615,7 +1755,8 @@ function sessionView(id: string): View {
     sendButton.disabled = true;
     sendButton.textContent = 'Sending…';
     const body: SendRequest = { text: action.text };
-    const r = await queued(() => post<OkResponse>('send', body));
+    const msgId = newMsgId();
+    const r = await queued(() => post<OkResponse>('send', body, msgId));
     sending = false;
     sendButton.textContent = 'Send';
     sendButton.disabled = !(card?.canSend ?? true);
@@ -1632,7 +1773,7 @@ function sessionView(id: string): View {
     tools.update();
     if (r.data?.queued) {
       const t = norm(action.text);
-      pending.push({ text: action.text.trim(), seen: (last?.turns ?? []).filter((x) => x.kind === 'user' && norm(x.text) === t).length });
+      pending.push({ text: action.text.trim(), seen: (last?.turns ?? []).filter((x) => x.kind === 'user' && norm(x.text) === t).length, msgId });
       if (last) showPending(last, true);
       toEnd('transcript');
     }
@@ -1646,7 +1787,9 @@ function sessionView(id: string): View {
   }
 
   const onVisible = () => {
-    if (card && document.visibilityState !== 'hidden') markRead(card);
+    if (document.visibilityState === 'hidden') return;
+    if (card) markRead(card);
+    onPageTouch();
   };
   document.addEventListener('visibilitychange', onVisible);
   const onCards = () => {
@@ -1659,12 +1802,16 @@ function sessionView(id: string): View {
   if (card) showCard(card);
   pick(from?.tab ?? 'transcript');
   showWork();
+  openDetailStream();
   void load();
   return {
     el,
     dispose: () => {
       disposed = true;
       window.clearTimeout(timer);
+      closeDetailStream();
+      window.clearTimeout(detailRetry);
+      for (const t of ['pointerdown', 'keydown', 'touchstart'] as const) window.removeEventListener(t, onPageTouch);
       window.clearTimeout(infoTimer);
       window.clearTimeout(blurTimer);
       window.clearInterval(progressTimer);

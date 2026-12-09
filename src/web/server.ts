@@ -16,6 +16,7 @@ import { writeFileAtomic } from '../core/atomicWrite';
 import type { DaemonConfig } from '../core/web/config';
 import { pollLoop } from '../core/web/pollLoop';
 import { RequestTimings, stepTimer, TIMINGS_SUMMARY_MS } from '../core/web/timings';
+import { ActionLog, actionKey } from '../core/web/actionLog';
 import {
   isMutating,
   MAX_BODY_BYTES,
@@ -30,17 +31,19 @@ import {
 import type { SessionSnapshot } from '../core/web/snapshot';
 import { parseWebSeen, webSeenPath } from '../core/web/webState';
 import { WebReadStore, webReadPath } from '../core/web/webRead';
-import type { CardsResponse, ErrorCode, ErrorResponse, ResumeResponse } from '../core/web/types';
+import type { CardsResponse, ErrorCode, ErrorResponse, ResumeResponse, SessionDetail } from '../core/web/types';
 import type { PageAssets } from './pageAssets';
 import { ScreenHub, type ScreenSetup } from './screenStream';
+import { DETAIL_EVENT_ID, DetailHub, type DetailSetup } from './detailStream';
+import { SendLog, withSends } from '../core/web/sends';
 import { claudeGone } from '../core/sessionSend';
 import { isPaneId, paneTarget, tmuxTargetGone } from '../core/tmux';
 import type { FoldersResponse, ProjectsResponse, ScreenEnd, ScreenFrame } from '../core/web/types';
 
 /**
  * The web access HTTP server: `node:http` on 127.0.0.1 only, wired to the web core. Every request, the page's assets
- * and the event stream included, goes through the same gates in this order: Host, auth, route, then for POSTs
- * Content-Type and Origin, then the body size. Everything the routes do is the core's (actions.ts, cards.ts).
+ * and the event streams included, goes through the same gates in this order: Host, auth, route, then for the streams
+ * the cross-site check, for POSTs Content-Type and Origin, then the body size. Everything the routes do is the core's (actions.ts, cards.ts).
  */
 
 /** The only address the daemon listens on. There is no setting, flag or variable for it. */
@@ -66,6 +69,8 @@ export interface WebServerOptions {
   timingsSummaryMs?: number;
   /** For tests: the screen streams' timings and tmux process (ScreenSetup). */
   screen?: Pick<ScreenSetup, 'idleMs' | 'debounceMs' | 'pollMs' | 'spawn'>;
+  /** For tests: the detail streams' limits and timings (DetailSetup). */
+  detailStreams?: Pick<DetailSetup, 'max' | 'idleMs' | 'pingMs'>;
 }
 
 /** How long a resume waits for its session to run again before it answers anyway. */
@@ -80,6 +85,8 @@ export interface WebServer {
   readonly clients: number;
   /** Open screen streams (the live Screen tab). */
   readonly screens: number;
+  /** Open detail stream watchers (one per user and session). */
+  readonly details: number;
 }
 
 /** A comment line on the event stream this often keeps proxies from closing it. */
@@ -91,6 +98,18 @@ const JS_TYPE = 'text/javascript; charset=utf-8';
 const CSS_TYPE = 'text/css; charset=utf-8';
 const ASSET_TYPES = { html: HTML_TYPE, js: JS_TYPE, css: CSS_TYPE } as const;
 const SSE_HEADERS = { 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no', Connection: 'keep-alive' } as const;
+/** What a cards event id looks like: `<boot>.<n>`. */
+const CARDS_EVENT_ID = /^[a-z0-9]{1,16}\.\d{1,12}$/;
+
+/**
+ * The event id a reconnecting page names: the browser's `Last-Event-ID` header, else `?last=` (a page that opens a new
+ * stream after polling). undefined unless it has the form `pattern` gives.
+ */
+function lastEventId(req: IncomingMessage, pattern: RegExp): string | undefined {
+  const header = req.headers['last-event-id'];
+  const raw = typeof header === 'string' && header ? header : new URL(req.url ?? '/', 'http://x').searchParams.get('last');
+  return raw && pattern.test(raw) ? raw : undefined;
+}
 
 const CODES: Readonly<Record<number, ErrorCode>> = {
   400: 'bad-request',
@@ -105,6 +124,9 @@ const CODES: Readonly<Record<number, ErrorCode>> = {
 };
 
 class BodyTooLarge extends Error {}
+
+/** What `cardFor` sends when there is no such session, as an action's result. */
+const NO_CARD: ActionResult<never> = { status: 404, body: { error: 'There is no such session.', code: 'not-found' } };
 
 /** The request body, at most MAX_BODY_BYTES (BodyTooLarge past that, before reading the rest). */
 function readBody(req: IncomingMessage): Promise<string> {
@@ -147,8 +169,28 @@ export function createWebServer(o: WebServerOptions): WebServer {
     run: (server, args) => actions.tmux(server)(args),
     ...o.screen,
   });
-  /** What each user's streams were sent last. */
+  /** Names this run in the event ids: a page from before a restart never names a current one. */
+  const boot = Date.now().toString(36);
+  /** What each user's streams were sent last, and its event id (`<boot>.<n>`). */
   const lastSent = new Map<string, string>();
+  const lastId = new Map<string, string>();
+  /**
+   * Each user's cards event count. Never reset while the daemon runs (lastId is, when the last stream closes), so an id
+   * a page kept from earlier never names a later state.
+   */
+  const eventCount = new Map<string, number>();
+  const nextCardsId = (user: string) => {
+    const n = (eventCount.get(user) ?? 0) + 1;
+    eventCount.set(user, n);
+    return `${boot}.${n}`;
+  };
+  /** The replies typed with a tab id and a message id, to tell the page which turn each became (core/web/sends.ts). */
+  const sends = new SendLog();
+  /** The answers to sends, keys and answers that named their tab and themselves: a retry gets the first one's. */
+  const actionLog = new ActionLog<ActionResult<unknown>>();
+  /** `fn`'s result, or the first one's for a request sent again with the same ids (`ActionLog`). */
+  const once = (user: string, id: string, body: { clientId?: string; msgId?: string }, fn: () => Promise<ActionResult<unknown>>) =>
+    body.clientId && body.msgId ? actionLog.run(actionKey(user, id, body.clientId, body.msgId), fn) : fn();
   let ping: NodeJS.Timeout | undefined;
   let cached: { at: number; cards: SessionCard[] } | undefined;
   const timings = new RequestTimings();
@@ -208,7 +250,9 @@ export function createWebServer(o: WebServerOptions): WebServer {
 
   // The event stream: every client gets the cards at connect; while any is connected the snapshot is read every
   // pollMs and sent to all of them when the cards changed.
-  const event = (body: CardsResponse) => `event: cards\ndata: ${JSON.stringify(body)}\n\n`;
+  // Each event is the whole list, so the last one is exact catch-up: a page that reconnects naming it gets nothing at
+  // connect, and one naming any other (or one from before a restart) gets the whole list.
+  const event = (body: CardsResponse, id: string) => `id: ${id}\nevent: cards\ndata: ${JSON.stringify(body)}\n\n`;
   const broadcast = (text: string, user?: string) => {
     for (const [res, u] of sse) if (user === undefined || u === user) res.write(text);
   };
@@ -223,8 +267,10 @@ export function createWebServer(o: WebServerOptions): WebServer {
         const body = await cardsResponse(cards, user);
         const key = JSON.stringify(body.cards);
         if (key !== lastSent.get(user)) {
+          const id = nextCardsId(user);
           lastSent.set(user, key);
-          broadcast(event(body), user);
+          lastId.set(user, id);
+          broadcast(event(body, id), user);
         }
       }
     } catch (err) {
@@ -240,20 +286,76 @@ export function createWebServer(o: WebServerOptions): WebServer {
     clearInterval(ping);
     ping = undefined;
     lastSent.clear();
+    lastId.clear();
   };
-  const openEvents = async (res: ServerResponse, user: string) => {
+  /** `last`: the event id the page has (lastEventId). */
+  const openEvents = async (res: ServerResponse, user: string, last: string | undefined) => {
     res.writeHead(200, { ...SECURITY_HEADERS, ...SSE_HEADERS });
     res.flushHeaders();
+    // The page has the list as this user's streams were sent it last: the poll sends what changes from there.
+    const current = last !== undefined && last === lastId.get(user);
     sse.set(res, user);
     res.on('close', () => {
       sse.delete(res);
       if (!sse.size) stopLoop();
     });
     startLoop();
+    if (current) return;
     const body = await cardsResponse(await recentCards(), user);
     if (!sse.has(res)) return;
-    if (!lastSent.has(user)) lastSent.set(user, JSON.stringify(body.cards));
-    res.write(event(body));
+    const key = JSON.stringify(body.cards);
+    let id = lastSent.get(user) === key ? lastId.get(user) : undefined;
+    if (!id) {
+      id = nextCardsId(user);
+      // The other streams of this user were sent another list: theirs stays the one the poll compares with.
+      if (!lastSent.has(user)) {
+        lastSent.set(user, key);
+        lastId.set(user, id);
+      }
+    }
+    res.write(event(body, id));
+  };
+
+  /** The session detail as the GET route gives it, with this user's sends matched to their turns. */
+  const detailFor = async (user: string, id: string, mark?: (step: string) => void): Promise<ActionResult<SessionDetail>> => {
+    // A read the page repeats every 2 s: cards at most pollMs old, as the list's (an action's are fresh).
+    const cards = await recentCards();
+    const card = cardById(cards, id);
+    mark?.('cards');
+    if (!card) return NO_CARD;
+    const r = await sessionDetail(card, { ...(await view(cards, user)), server: serverOf(card) }, actions, mark);
+    return r.status === 200 ? { status: 200, body: withSends(r.body, sends.sent(card.id, user), Date.now()) } : r;
+  };
+  const details = new DetailHub({ detail: (user, id) => detailFor(user, id), boot, pollMs: config.pollMs, log, ...o.detailStreams });
+
+  /**
+   * The open session's stream (DetailHub): `detail` events, and `end` (DetailEnd). A session the user cannot see is a
+   * 404 before the stream opens, as for the GET route.
+   */
+  const openDetail = async (req: IncomingMessage, res: ServerResponse, id: string, user: string): Promise<void> => {
+    const card = await cardFor(res, id, recentCards);
+    if (!card) return;
+    res.writeHead(200, { ...SECURITY_HEADERS, ...SSE_HEADERS });
+    res.flushHeaders();
+    let open = true;
+    const leave = details.open(
+      {
+        write: (text) => {
+          if (open) res.write(text);
+        },
+        end: () => {
+          open = false;
+          res.end();
+        },
+      },
+      user,
+      id,
+      lastEventId(req, DETAIL_EVENT_ID),
+    );
+    res.on('close', () => {
+      open = false;
+      leave();
+    });
   };
 
   /** The card `id` among the live cards in scope, else a 404 sent. */
@@ -263,6 +365,9 @@ export function createWebServer(o: WebServerOptions): WebServer {
     if (!card) sendError(res, 404, 'There is no such session.');
     return card;
   };
+
+  /** The card `id` among the live cards in scope (fresh), for an action whose answer `ActionLog` keeps. */
+  const liveCard = async (id: string) => cardById(await freshCards(), id);
 
   /** The card's pane id: its own, or the one its tmux session shows. undefined: no terminal (410 sent). */
   const paneOf = async (res: ServerResponse, card: SessionCard): Promise<string | undefined> => {
@@ -363,7 +468,9 @@ export function createWebServer(o: WebServerOptions): WebServer {
       case 'cards':
         return sendJson(res, 200, await cardsResponse(await recentCards(), user ?? ''));
       case 'events':
-        return openEvents(res, user ?? '');
+        return openEvents(res, user ?? '', lastEventId(req, CARDS_EVENT_ID));
+      case 'detailEvents':
+        return openDetail(req, res, route.id, user ?? '');
       case 'screen':
         return openScreen(res, route.id, user);
       case 'folders':
@@ -377,13 +484,8 @@ export function createWebServer(o: WebServerOptions): WebServer {
         const got = o.composer ? await o.composer.get(feature.dir) : { listing: undefined, onDisk: [], pending: false };
         return sendJson(res, 200, composerResponse({ claude: config.claude, ...got }));
       }
-      case 'detail': {
-        // A read the page repeats every 2 s: cards at most pollMs old, as the list's (an action's are fresh).
-        const card = await cardFor(res, route.id, recentCards);
-        mark?.('cards');
-        if (card) sendResult(res, await sessionDetail(card, { ...(await view(await recentCards(), user ?? '')), server: serverOf(card) }, actions, mark));
-        return;
-      }
+      case 'detail':
+        return sendResult(res, await detailFor(user ?? '', route.id, mark));
       default:
         return mutate(req, res, route, user ?? '');
     }
@@ -401,22 +503,38 @@ export function createWebServer(o: WebServerOptions): WebServer {
     if (route.kind === 'send') {
       const body = parseSendBody(raw);
       if ('status' in body) return sendError(res, body.status, body.error);
-      const card = await cardFor(res, route.id);
-      if (card) sendResult(res, await sendText(card, body.text, serverOf(card), actions));
+      sendResult(res, await once(user, route.id, body, async () => {
+        const card = await liveCard(route.id);
+        if (!card) return NO_CARD;
+        const at = Date.now();
+        const r = await sendText(card, body.text, serverOf(card), actions);
+        if (r.status === 200 && body.clientId && body.msgId) {
+          sends.noteSend(card.id, { user, clientId: body.clientId, msgId: body.msgId, text: body.text, at, queued: r.body.queued === true });
+        }
+        return r;
+      }));
+      details.kick(route.id);
     } else if (route.kind === 'key') {
       const body = parseKeyBody(raw);
       if ('status' in body) return sendError(res, body.status, body.error);
-      const card = await cardFor(res, route.id);
-      if (card) sendResult(res, await pressKey(card, body.key, serverOf(card), actions, { tray: body.tray }));
+      sendResult(res, await once(user, route.id, body, async () => {
+        const card = await liveCard(route.id);
+        return card ? pressKey(card, body.key, serverOf(card), actions, { tray: body.tray }) : NO_CARD;
+      }));
+      details.kick(route.id);
     } else if (route.kind === 'answer') {
       const body = parseAnswerBody(raw);
       if ('status' in body) return sendError(res, body.status, body.error);
-      const card = await cardFor(res, route.id);
-      if (card) sendResult(res, await answerSession(card, body, serverOf(card), actions));
+      sendResult(res, await once(user, route.id, body, async () => {
+        const card = await liveCard(route.id);
+        return card ? answerSession(card, body, serverOf(card), actions, { user }) : NO_CARD;
+      }));
+      details.kick(route.id);
     } else if (route.kind === 'end') {
       const card = await cardFor(res, route.id);
       if (card) sendResult(res, await endSession(card, serverOf(card), actions));
       cached = undefined;
+      details.kick(route.id);
     } else if (route.kind === 'read') {
       const body = parseReadBody(raw);
       if ('status' in body) return sendError(res, body.status, body.error);
@@ -457,10 +575,11 @@ export function createWebServer(o: WebServerOptions): WebServer {
     if ('status' in route) {
       return route.status === 405 ? sendError(res, 405, 'Method not allowed.', { Allow: 'GET, POST' }) : sendError(res, 404, 'Not found.');
     }
-    if ((route.kind === 'screen' || route.kind === 'events') && crossSiteRequest(req.headers, config.port, publicHost)) return sendError(res, 403, 'This request did not come from the DevDesk page.');
+    const stream = route.kind === 'screen' || route.kind === 'events' || route.kind === 'detailEvents';
+    if (stream && crossSiteRequest(req.headers, config.port, publicHost)) return sendError(res, 403, 'This request did not come from the DevDesk page.');
     if (!isMutating(route)) {
       // The streams stay open as long as the page does: not timed.
-      if (route.kind === 'events' || route.kind === 'screen') return run(req, res, route, auth.user);
+      if (stream) return run(req, res, route, auth.user);
       const steps = stepTimer();
       await run(req, res, route, auth.user, steps.mark);
       return noteTiming(`${method} ${route.kind}`, steps);
@@ -504,6 +623,7 @@ export function createWebServer(o: WebServerOptions): WebServer {
         stopLoop();
         clearInterval(summaryTimer);
         screens.closeAll();
+        details.closeAll();
         for (const res of sse.keys()) res.end();
         sse.clear();
         server.close(() => resolve());
@@ -514,6 +634,9 @@ export function createWebServer(o: WebServerOptions): WebServer {
     },
     get screens() {
       return screens.size;
+    },
+    get details() {
+      return details.size;
     },
   };
 }

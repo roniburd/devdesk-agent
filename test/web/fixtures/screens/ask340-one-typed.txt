@@ -1,0 +1,11 @@
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Pet
+
+  Which pet do you prefer?
+    1. Cat
+       Independent, low-maintenance, and quiet.
+    2. Dog
+       Loyal, active, and eager to play.
+  ❯ 3. a parrot named Polly
+
+  ↑/↓ to navigate · Enter to submit · ctrl+g to edit in VS Code · Esc to cancel

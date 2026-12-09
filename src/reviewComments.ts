@@ -1,5 +1,7 @@
 import { basename } from 'node:path';
 import * as vscode from 'vscode';
+import { PaneBusy } from './core/answerFiles';
+import { DialogOpenedError } from './core/paneScreen';
 import { type ReviewNote, reviewPrompt } from './core/reviewNotes';
 import type { SessionCard } from './core/sessions';
 import { runningSessions, sendBlocker, sessionTitle } from './core/sessionSend';
@@ -178,7 +180,15 @@ export class ReviewComments implements vscode.Disposable {
     if (idle.length) {
       const picked = idle.length === 1 ? idle[0] : await this.boardSessions.pick({ title: `Send ${what} to`, cards: idle });
       if (!picked || typeof picked === 'string') return undefined;
-      await this.boardSessions.typeInto(picked, prompt, { multiline: true });
+      try {
+        await this.boardSessions.typeInto(picked, prompt, { multiline: true });
+      } catch (err) {
+        if (!(err instanceof DialogOpenedError) && !(err instanceof PaneBusy)) throw err;
+        // Typed but not sent (Enter would have answered the dialog), or not typed (web access answers there).
+        void vscode.window.showWarningMessage(err.message, 'Open session').then((a) => a && this.boardSessions.open(picked));
+        log.info(`did not send ${what} on ${feature.name}: ${err instanceof PaneBusy ? 'web access is answering' : 'a dialog opened'} in ${sessionTitle(picked)}`);
+        return undefined;
+      }
       const sentTo = sessionTitle(picked);
       void vscode.window.showInformationMessage(`Sent ${what} to "${sentTo}".`, 'Open session').then((a) => a && this.boardSessions.open(picked));
       log.info(`sent ${what} on ${feature.name} to ${sentTo}`);

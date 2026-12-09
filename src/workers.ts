@@ -21,6 +21,7 @@ import {
   type Coordinator,
   listText,
   type Mailbox,
+  type MailTyped,
   mailboxFileName,
   mailboxLine,
   type MailboxLine,
@@ -33,6 +34,7 @@ import {
   readMailboxes,
   replyText,
   taskOfCard,
+  typeMail,
   unread,
   type WorkerMessage,
   type WorkerTask,
@@ -369,13 +371,16 @@ export class WorkerHub implements vscode.Disposable {
       const task = box.tasks.find((t) => t.id === reply.task);
       const card = task && cardOfSession(cards, task.server, task.session);
       if (!card || !(await this.idle(card))) continue;
-      await this.change(file, async (now) => {
+      const typed = await this.change<MailTyped | undefined>(file, async (now) => {
         if (now.delivered.has(reply.id)) return { lines: [], result: undefined };
-        await this.boardSessions.typeInto(card, replyText(reply, command), { multiline: true });
+        const r = await typeMail(() => this.boardSessions.typeInto(card, replyText(reply, command), { multiline: true }));
+        if (r.outcome === 'busy') return { lines: [], result: r };
         this.typed++;
-        return { lines: [{ t: 'delivered', ids: [reply.id], at: Date.now() }], result: undefined };
+        return { lines: [{ t: 'delivered', ids: [reply.id], at: Date.now() }], result: r };
       });
-      log.info(`workers: typed the coordinator's answer into ${task.session}`);
+      if (typed?.outcome === 'sent') log.info(`workers: typed the coordinator's answer into ${task.session}`);
+      else if (typed?.outcome === 'left') log.warn(`workers: the coordinator's answer to ${task.session} waits at its prompt: ${typed.message}`);
+      else if (typed?.outcome === 'busy') log.info(`workers: web access is answering in ${task.session}; the coordinator's answer goes on the next look`);
     }
   }
 
@@ -385,9 +390,14 @@ export class WorkerHub implements vscode.Disposable {
     await this.change(file, async (now) => {
       const batch = nudgeBatch(now);
       if (!batch.length) return { lines: [], result: undefined };
-      await this.boardSessions.typeInto(coordinator, nudgeText(batch.length, command));
+      const r = await typeMail(() => this.boardSessions.typeInto(coordinator, nudgeText(batch.length, command)));
+      if (r.outcome === 'busy') {
+        log.info(`workers: web access is answering in ${coordinator.tmuxSession}; it hears of its workers' messages on the next look`);
+        return { lines: [], result: undefined };
+      }
       this.typed++;
-      log.info(`workers: told ${coordinator.tmuxSession} about ${batch.length} worker message(s)`);
+      if (r.outcome === 'left') log.warn(`workers: the note about ${batch.length} worker message(s) waits at ${coordinator.tmuxSession}'s prompt: ${r.message}`);
+      else log.info(`workers: told ${coordinator.tmuxSession} about ${batch.length} worker message(s)`);
       return { lines: [{ t: 'nudged', ids: batch, at: Date.now() }], result: undefined };
     });
   }

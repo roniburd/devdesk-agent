@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { modelLabel, screenContextPct, sessionMeta, transcriptMeta } from '../../src/core/web/sessionMeta';
+import { modelLabel, screenContextPct, sessionMeta, transcriptClaudeVersion, transcriptMeta } from '../../src/core/web/sessionMeta';
 
 const line = (o: object) => JSON.stringify(o);
 const request = (model: string, effort?: string, querySource = 'repl_main_thread:outputStyle:Concise') =>
@@ -53,5 +53,14 @@ describe('screenContextPct', () => {
   it('goes with the transcript in sessionMeta', () => {
     expect(sessionMeta([request('claude-opus-5-5', 'high')], screen('Context: 12%'))).toEqual({ model: 'Opus 5.5', effort: 'high', contextPct: 12 });
     expect(sessionMeta([], '')).toBeUndefined();
+  });
+});
+
+describe('transcriptClaudeVersion', () => {
+  it('is the version the newest line names, without a suffix', () => {
+    const l = (v?: string) => JSON.stringify({ type: 'assistant', ...(v ? { version: v } : {}) });
+    expect(transcriptClaudeVersion([l('2.1.300'), l('2.1.339-beta.1'), l()])).toBe('2.1.339');
+    expect(transcriptClaudeVersion([l('2.1.300'), 'garbled "version"'])).toBe('2.1.300');
+    expect(transcriptClaudeVersion([l('latest'), l()])).toBeUndefined();
   });
 });

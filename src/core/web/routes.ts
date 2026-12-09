@@ -1,5 +1,5 @@
 import { isWebKey } from './keys';
-import type { AnswerRequest, KeyRequest, NewSessionRequest, QuestionAnswer, ReadRequest, SendRequest } from './types';
+import type { AnswerRequest, KeyRequest, NewSessionRequest, QuestionAnswer, ReadRequest, RequestIds, SendRequest } from './types';
 
 /** The web access routes (see the table in the plan): which request is which, and their bodies checked. */
 export type Route =
@@ -11,6 +11,7 @@ export type Route =
   | { kind: 'projects' }
   | { kind: 'composer' }
   | { kind: 'detail'; id: string }
+  | { kind: 'detailEvents'; id: string }
   | { kind: 'send'; id: string }
   | { kind: 'key'; id: string }
   | { kind: 'answer'; id: string }
@@ -51,12 +52,13 @@ export function parseRoute(method: string, path: string): Route | { status: 404 
   const p = path.split('?')[0];
   const by = (routes: { GET?: Route; POST?: Route }) => (method === 'GET' || method === 'POST' ? routes[method] : undefined) ?? { status: 405 as const };
   if (Object.hasOwn(FIXED, p)) return by(FIXED[p]);
-  const m = /^\/api\/sessions\/([^/]+)(?:\/(send|key|answer|resume|end|read|screen))?$/.exec(p);
+  const m = /^\/api\/sessions\/([^/]+)(?:\/(send|key|answer|resume|end|read|screen|events))?$/.exec(p);
   if (!m) return { status: 404 };
   const id = decode(m[1]);
   if (!id || id === '.' || id === '..' || id.includes('/')) return { status: 404 };
   if (!m[2]) return by({ GET: { kind: 'detail', id } });
   if (m[2] === 'screen') return by({ GET: { kind: 'screen', id } });
+  if (m[2] === 'events') return by({ GET: { kind: 'detailEvents', id } });
   if (m[2] === 'resume') return by({ POST: { kind: 'resume', id } });
   if (m[2] === 'end') return by({ POST: { kind: 'end', id } });
   if (m[2] === 'read') return by({ POST: { kind: 'read', id } });
@@ -68,16 +70,36 @@ type BodyError = { status: 400 | 413; error: string };
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const tooLong = (s: string) => Buffer.byteLength(s, 'utf8') > MAX_TEXT_BYTES;
 
+/** A page tab's id and a request's id (`RequestIds`): 8 to 64 letters, digits, `_` or `-`. */
+const ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
+/** The body's `clientId` and `msgId`, each optional; undefined when one is there but not an id. */
+function requestIds(raw: Record<string, unknown>): RequestIds | undefined {
+  const ids: RequestIds = {};
+  for (const k of ['clientId', 'msgId'] as const) {
+    const v = raw[k];
+    if (v === undefined) continue;
+    if (typeof v !== 'string' || !ID_RE.test(v)) return undefined;
+    ids[k] = v;
+  }
+  return ids;
+}
+const badIds = { status: 400 as const, error: 'The request ids (clientId, msgId) must be 8 to 64 letters, digits, _ or -.' };
+
 export function parseSendBody(raw: unknown): SendRequest | BodyError {
   if (!isObject(raw) || typeof raw.text !== 'string') return { status: 400, error: 'Send {"text": "…"}.' };
+  const ids = requestIds(raw);
+  if (!ids) return badIds;
   if (!raw.text.trim()) return { status: 400, error: 'There is nothing to send.' };
   if (tooLong(raw.text)) return { status: 413, error: `The text is over ${MAX_TEXT_BYTES / 1024} KiB.` };
-  return { text: raw.text };
+  return { text: raw.text, ...ids };
 }
 
 export function parseKeyBody(raw: unknown): KeyRequest | { status: 400; error: string } {
   if (!isObject(raw) || !isWebKey(raw.key) || (raw.tray !== undefined && typeof raw.tray !== 'boolean')) return { status: 400, error: 'Not a key web access can press.' };
-  return raw.tray ? { key: raw.key, tray: true } : { key: raw.key };
+  const ids = requestIds(raw);
+  if (!ids) return badIds;
+  return raw.tray ? { key: raw.key, tray: true, ...ids } : { key: raw.key, ...ids };
 }
 
 /** How many questions, choices or rows an answer may name. */
@@ -89,7 +111,11 @@ const isToolId = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z
 export function parseAnswerBody(raw: unknown): AnswerRequest | BodyError {
   const bad = { status: 400 as const, error: 'Not an answer web access can send.' };
   if (!isObject(raw) || typeof raw.sheet !== 'string' || !raw.sheet || raw.sheet.length > 512) return bad;
-  const sheet = raw.sheet;
+  const ids = requestIds(raw);
+  if (!ids) return badIds;
+  if (raw.confirmed !== undefined && raw.confirmed !== true) return bad;
+  // What every answer carries besides its kind's fields.
+  const common = { sheet: raw.sheet, ...ids, ...(raw.confirmed === true ? { confirmed: true as const } : {}) };
   const text = (v: unknown): string | undefined | BodyError => {
     if (v === undefined) return undefined;
     if (typeof v !== 'string') return bad;
@@ -105,16 +131,16 @@ export function parseAnswerBody(raw: unknown): AnswerRequest | BodyError {
       if (isErr(t)) return t;
       answers.push({ choices: [...new Set(a.choices as number[])], ...(t?.trim() ? { text: t } : {}) });
     }
-    return { kind: 'question', tool: raw.tool, answers, sheet };
+    return { kind: 'question', tool: raw.tool, answers, ...common };
   }
-  if (raw.kind === 'chat') return isToolId(raw.tool) ? { kind: 'chat', tool: raw.tool, sheet } : bad;
+  if (raw.kind === 'chat') return isToolId(raw.tool) ? { kind: 'chat', tool: raw.tool, ...common } : bad;
   if (raw.kind !== 'plan' && raw.kind !== 'dialog') return bad;
   if (!isIndex(raw.choice) || typeof raw.label !== 'string' || !raw.label || raw.label.length > 1000) return bad;
-  if (raw.kind === 'dialog') return { kind: 'dialog', choice: raw.choice, label: raw.label, sheet };
+  if (raw.kind === 'dialog') return { kind: 'dialog', choice: raw.choice, label: raw.label, ...common };
   if (!isToolId(raw.tool)) return bad;
   const t = text(raw.text);
   if (isErr(t)) return t;
-  return { kind: 'plan', tool: raw.tool, choice: raw.choice, label: raw.label, ...(t?.trim() ? { text: t } : {}), sheet };
+  return { kind: 'plan', tool: raw.tool, choice: raw.choice, label: raw.label, ...(t?.trim() ? { text: t } : {}), ...common };
 }
 
 /** POST api/sessions/<id>/read: `at`, the card's `updatedAt` as the page showed it (a session that changed since stays unread). */

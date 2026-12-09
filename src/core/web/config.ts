@@ -39,6 +39,8 @@ export interface WebSettings {
   publicHost: unknown;
   tunnelCommand: unknown;
   pollMs: unknown;
+  /** devdesk.web.hookAnswers */
+  hookAnswers?: unknown;
   /** devdesk.web.tunnelName */
   tunnelName?: unknown;
   /** devdesk.web.tunnel; in a DaemonConfig, the preset that ran ('' none). */
@@ -68,6 +70,11 @@ export interface WebAccessSettings {
   tunnelCommand: string;
   /** 500..60000, default 2000. */
   pollMs: number;
+  /**
+   * Answer permission prompts, questions and plan approvals through the answer hook (`devdesk_answer.py`) where it
+   * can, instead of typing keys. Only `false` turns it off.
+   */
+  hookAnswers: boolean;
   /** What fills {host} (tunnelLabel()); '' -> this machine's short host name. */
   tunnelName: string;
   /** The preset's URL rules (TunnelSpec); '' with none. */
@@ -110,6 +117,7 @@ export function resolveWebSettings(s: WebSettings, ctx: { provider?: WebProvider
     port: validPort(s.port) ? s.port : DEFAULT_WEB_PORT,
     publicHost,
     pollMs: pollOf(s.pollMs),
+    hookAnswers: s.hookAnswers !== false,
     tunnelName: tunnelLabel(str(s.tunnelName)),
     cloudflare: { team: cloudflareTeamOf(s.cloudflareTeam ?? cf.team), audience: cloudflareAudienceOf(s.cloudflareAudience ?? cf.audience) },
     ngrokProvider: ngrokProviderOf(s.ngrokProvider),
@@ -260,6 +268,7 @@ function configProblem(r: Record<string, unknown>): string | undefined {
   if (!isStringArray(r.allowedUsers)) return 'allowedUsers must be an array of strings';
   if (!isStringArray(r.claudeSessionsDirs) || r.claudeSessionsDirs.some((d) => !d)) return 'claudeSessionsDirs must be an array of non-empty strings';
   if (!isFiniteNumber(r.pollMs)) return 'pollMs must be a number';
+  if (r.hookAnswers !== undefined && typeof r.hookAnswers !== 'boolean') return 'hookAnswers must be a boolean';
   if (!optionalString(r.root)) return 'root must be a string';
   if (!isStringArray(r.scopeDirs)) return 'scopeDirs must be an array of strings';
   if (r.scope !== 'workspace' && r.scope !== 'all') return "scope must be 'workspace' or 'all'";
@@ -380,6 +389,7 @@ export function defaultDaemonConfig(home: string, user: string): DaemonConfig {
     publicHost: '',
     tunnelCommand: '',
     pollMs: DEFAULT_POLL_MS,
+    hookAnswers: true,
     tunnelName: '',
     tunnel: '',
     tunnelUrlHost: '',

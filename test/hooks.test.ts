@@ -3,7 +3,9 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { ANSWER_SCRIPT, answerHookCommand } from '../src/core/answerHook';
 import {
+  addAnswerHook,
   addHooks,
   backupStamp,
   backupsToPrune,
@@ -255,12 +257,89 @@ describe('install and remove on disk', () => {
     expect(hasHooks(JSON.parse(await readFile(settingsPath(), 'utf8')), expected())).toBe(true);
   });
 
+  it('installs the answer hook and its script for Claude Code 2.1.339, and reports it outdated while either is missing', async () => {
+    const answerScript = join(home, '.claude', 'devdesk', 'devdesk_answer.py');
+    const answerCmd = answerHookCommand(answerScript, stateDir());
+    expect((await installHooksInto(cdir(), now, stateDir(), '2.1.339')).changed).toBe(true);
+    expect(await readFile(answerScript, 'utf8')).toBe(ANSWER_SCRIPT);
+    expect((await stat(answerScript)).mode & 0o777).toBe(0o644);
+    const settings = JSON.parse(await readFile(settingsPath(), 'utf8'));
+    expect(settings.hooks.PermissionRequest.flatMap((g: { hooks: unknown[] }) => g.hooks)).toContainEqual({ type: 'command', command: answerCmd, timeout: 1800 });
+    expect(await readHooksStatus(cdir(), stateDir(), '2.1.339')).toBe('installed');
+    expect(await installHooksInto(cdir(), now, stateDir(), '2.1.339')).toEqual({ changed: false });
+    // An older Claude Code needs no answer hook: still installed.
+    expect(await readHooksStatus(cdir(), stateDir(), '2.1.300')).toBe('installed');
+    // The script missing, or older: outdated until installed again.
+    await rm(answerScript);
+    expect(await readHooksStatus(cdir(), stateDir(), '2.1.339')).toBe('outdated');
+    await writeFile(answerScript, '#!/usr/bin/env python3\n# devdesk-answer-version: 200\n');
+    expect(await readHooksStatus(cdir(), stateDir(), '2.1.339')).toBe('outdated');
+    await installHooksInto(cdir(), now, stateDir(), '2.1.339');
+    expect(await readHooksStatus(cdir(), stateDir(), '2.1.339')).toBe('installed');
+    // The entry missing (hooks installed for an older Claude Code, which then was upgraded): outdated.
+    await installHooksInto(cdir(), now, stateDir(), '2.1.300');
+    const older = JSON.parse(await readFile(settingsPath(), 'utf8'));
+    expect(JSON.stringify(older)).not.toContain('devdesk_answer.py');
+    expect(await readHooksStatus(cdir(), stateDir(), '2.1.300')).toBe('installed');
+    expect(await readHooksStatus(cdir(), stateDir(), '2.1.339')).toBe('outdated');
+  });
+
   it('changes nothing when settings.json is not valid JSON', async () => {
     await writeFile(settingsPath(), '{ broken');
     await expect(installHooksInto(cdir(), now, stateDir())).rejects.toThrow(/not valid JSON/);
     await expect(removeHooksFrom(cdir(), now)).rejects.toThrow(/not valid JSON/);
     expect(await readFile(settingsPath(), 'utf8')).toBe('{ broken');
     expect(await readdir(join(home, '.claude'))).toEqual(['settings.json']);
+  });
+});
+
+describe('answer hook entry', () => {
+  const ANSWER_CMD = answerHookCommand('/home/u/.claude/devdesk/devdesk_answer.py', STATE);
+  const permission = (settings: Record<string, unknown>) =>
+    ((settings.hooks as Record<string, Array<{ hooks: Array<{ command: string; timeout?: number }> }>>).PermissionRequest ?? []).flatMap((g) => g.hooks);
+
+  it('is added on Claude Code 2.1.339 or later, with a timeout of 1800 s and its output kept', () => {
+    for (const version of ['2.1.339', '2.2.0']) {
+      const entries = permission(addAnswerHook(addHooks(existing, CMD), ANSWER_CMD, version));
+      expect(entries).toEqual([
+        { type: 'command', command: CMD, timeout: 5 },
+        { type: 'command', command: ANSWER_CMD, timeout: 1800 },
+      ]);
+      // Its stdout carries the decision: only stderr goes.
+      expect(ANSWER_CMD).not.toMatch(/[^2]>\/dev\/null/);
+      expect(ANSWER_CMD).toContain(' 2>/dev/null; exit 0');
+    }
+  });
+
+  it('is not added on an older or unknown Claude Code, and an old one goes', () => {
+    const installed = addAnswerHook(addHooks(existing, CMD), ANSWER_CMD, '2.1.339');
+    for (const version of ['2.1.300', undefined]) {
+      expect(permission(addAnswerHook(addHooks(existing, CMD), ANSWER_CMD, version))).toEqual([{ type: 'command', command: CMD, timeout: 5 }]);
+      expect(permission(addAnswerHook(installed, ANSWER_CMD, version))).toEqual([{ type: 'command', command: CMD, timeout: 5 }]);
+    }
+    expect(addAnswerHook(existing, ANSWER_CMD, undefined)).toEqual(existing);
+  });
+
+  it('replaces one for another state directory and keeps an exact one in place', () => {
+    const old = addAnswerHook(addHooks(existing, CMD), answerHookCommand('/home/u/.claude/devdesk/devdesk_answer.py', '/old'), '2.1.339');
+    expect(permission(addAnswerHook(old, ANSWER_CMD, '2.1.339')).map((h) => h.command)).toEqual([CMD, ANSWER_CMD]);
+    const once = addAnswerHook(addHooks(existing, CMD), ANSWER_CMD, '2.1.339');
+    expect(addAnswerHook(once, ANSWER_CMD, '2.1.339')).toEqual(once);
+  });
+
+  it('is left alone by the status hook entries, as a v1 window would add or upgrade them', () => {
+    const installed = addAnswerHook(addHooks(existing, CMD), ANSWER_CMD, '2.1.339');
+    // Another state directory: the status hook's entries are replaced (dropOurs), the answer hook's stay.
+    const other = hookCommand('/home/u/.claude/devdesk/devdesk_hook.py', '/v1-state');
+    expect(permission(addHooks(installed, other)).map((h) => h.command)).toEqual([ANSWER_CMD, other]);
+    expect(permission(addHooks(installed, CMD))).toEqual(permission(installed));
+  });
+
+  it('is removed with the status hooks', () => {
+    const installed = addAnswerHook(addHooks(existing, CMD), ANSWER_CMD, '2.1.339');
+    expect(removeHooks(installed)).toEqual(existing);
+    const alone = { hooks: { PermissionRequest: [{ hooks: [{ type: 'command', command: ANSWER_CMD, timeout: 1800 }, { type: 'command', command: 'echo mine' }] }] } };
+    expect(removeHooks(alone)).toEqual({ hooks: { PermissionRequest: [{ hooks: [{ type: 'command', command: 'echo mine' }] }] } });
   });
 });
 
@@ -759,6 +838,13 @@ describe('hook script waits', () => {
     send('PreToolUse', { tool_name: 'AskUserQuestion', tool_use_id: id, tool_input: { questions: [{ question: 'Which region?' }] } });
   const bash = (event: string, id: string, extra: Record<string, unknown> = {}) =>
     send(event, { tool_name: 'Bash', tool_use_id: id, tool_input: { command: 'npm test' }, ...extra });
+  /** A record without its recentTools, which a PreToolUse adds to even when nothing else changes. */
+  const shown = (r: Record<string, unknown>) => {
+    const { recentTools, ...rest } = r;
+    void recentTools;
+    return rest;
+  };
+  const recentIds = (r: { recentTools?: Array<{ id: string }> | null }) => (r.recentTools ?? []).map((e) => e.id);
 
   it('keeps a question a question when Claude Code asks permission for the same tool call', async () => {
     send('UserPromptSubmit', { prompt: 'go' });
@@ -853,7 +939,8 @@ describe('hook script waits', () => {
     // Another subagent's work, and the asking one's parallel tool finishing, leave it waiting.
     bash('PreToolUse', 'toolu_o', { agent_id: 'a2' });
     send('PostToolUse', { tool_name: 'Read', tool_use_id: 'toolu_r', agent_id: 'a1' });
-    expect(await record()).toEqual(waiting);
+    expect(shown(await record())).toEqual(shown(waiting));
+    expect(recentIds(await record())).toEqual(['toolu_t', 'toolu_o']);
     bash('PostToolUse', 'toolu_c', { agent_id: 'a1' });
     expect(await record()).toMatchObject({ state: 'working', detail: 'Running agent: Research Orca', wait: null, stateBeforeWait: null });
     // The asking subagent moving on ends its wait too.
@@ -871,7 +958,8 @@ describe('hook script waits', () => {
     expect(done).toMatchObject({ state: 'done', asksQuestion: true, wait: null });
     // A background subagent's tools leave a finished session finished.
     bash('PreToolUse', 'toolu_x', { agent_id: 'a1' });
-    expect(await record()).toEqual(done);
+    expect(shown(await record())).toEqual(shown(done));
+    expect((await record()).recentTools).toEqual([{ id: 'toolu_x', name: 'Bash', agentId: 'a1', inputKey: expect.stringMatching(/^[0-9a-f]{16}$/), at: expect.any(Number) }]);
     bash('PermissionRequest', 'toolu_c', { agent_id: 'a1' });
     expect(await record()).toMatchObject({ state: 'waiting', turnEndedAt: null, stateBeforeWait: { state: 'done', asksQuestion: true, turnEndedAt: done.turnEndedAt } });
     bash('PostToolUse', 'toolu_c', { agent_id: 'a1' });
@@ -904,9 +992,11 @@ describe('hook script waits', () => {
     send('Notification', { message: 'MCP server wants input', notification_type: 'elicitation_dialog' });
     expect(await record()).toEqual(waiting);
     send('PreToolUse', { tool_name: 'Read', tool_use_id: 'toolu_r' });
-    expect(await record()).toEqual(waiting);
+    expect(shown(await record())).toEqual(shown(waiting));
+    expect(recentIds(await record())).toEqual(['toolu_m', 'toolu_r']);
+    const reading = await record();
     send('ElicitationResult', { mcp_server_name: 'jira', elicitation_id: 'other', action: 'accept' });
-    expect(await record()).toEqual(waiting);
+    expect(await record()).toEqual(reading);
     send('ElicitationResult', { ...form, action: 'accept' });
     expect(await record()).toMatchObject({ state: 'working', detail: working.detail, wait: null, stateBeforeWait: null, event: 'ElicitationResult' });
     // A result with no form open changes nothing.
@@ -953,6 +1043,163 @@ describe('hook script waits', () => {
   });
 });
 
+describe('hook script recent tool calls and permission mode', () => {
+  let dir: string;
+  let script: string;
+  let state: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'devdesk-recent-'));
+    script = join(dir, 'devdesk_hook.py');
+    state = join(dir, 'state');
+    await writeFile(script, HOOK_SCRIPT);
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const send = (event: string, extra: Record<string, unknown> = {}) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, DEVDESK_STATE_DIR: state };
+    delete env.TMUX;
+    delete env.TMUX_PANE;
+    const input = JSON.stringify({ session_id: 'abc', hook_event_name: event, cwd: '/w/x', ...extra });
+    expect(spawnSync('python3', ['-I', script], { input, env, encoding: 'utf8' })).toMatchObject({ status: 0, stdout: '' });
+  };
+  const record = async () => JSON.parse(await readFile(join(state, 'abc.json'), 'utf8'));
+  const ids = async () => ((await record()).recentTools ?? []).map((e: { id: string }) => e.id);
+  const bash = (event: string, command: string, extra: Record<string, unknown> = {}) => send(event, { tool_name: 'Bash', tool_input: { command }, ...extra });
+
+  it('adds a call on PreToolUse, also when nothing else changes, and ends it on its Post event or batch', async () => {
+    send('UserPromptSubmit', { prompt: 'go' });
+    bash('PreToolUse', 'ls', { tool_use_id: 'toolu_1' });
+    expect((await record()).recentTools).toEqual([{ id: 'toolu_1', name: 'Bash', inputKey: expect.stringMatching(/^[0-9a-f]{16}$/), at: expect.any(Number) }]);
+    send('PreToolUse', { tool_name: 'Read', tool_use_id: 'toolu_2', tool_input: { file_path: '/w/x/a' } });
+    send('PreToolUse', { tool_name: 'Grep', tool_use_id: 'toolu_3', tool_input: { pattern: 'x' } });
+    expect(await ids()).toEqual(['toolu_1', 'toolu_2', 'toolu_3']);
+    bash('PostToolUse', 'ls', { tool_use_id: 'toolu_1' });
+    send('PostToolUseFailure', { tool_name: 'Read', tool_use_id: 'toolu_2' });
+    expect(await ids()).toEqual(['toolu_3']);
+    send('PostToolBatch', { tool_calls: [{ tool_use_id: 'toolu_3' }] });
+    expect((await record()).recentTools).toBeNull();
+
+    // A subagent's wait is open: another agent's call changes nothing the record shows, but is remembered.
+    bash('PermissionRequest', 'npm test', { tool_use_id: 'toolu_c', agent_id: 'a1' });
+    const waiting = await record();
+    bash('PreToolUse', 'pwd', { tool_use_id: 'toolu_o', agent_id: 'a2' });
+    expect(await record()).toMatchObject({ ...waiting, recentTools: [{ id: 'toolu_o', agentId: 'a2' }] });
+    bash('PostToolUse', 'npm test', { tool_use_id: 'toolu_c', agent_id: 'a1' });
+
+    // A finished session: a background subagent's call is remembered, and its batch end forgets it.
+    send('Stop');
+    const done = await record();
+    bash('PreToolUse', 'date', { tool_use_id: 'toolu_bg', agent_id: 'a1' });
+    expect(await record()).toMatchObject({ ...done, recentTools: [{ id: 'toolu_o' }, { id: 'toolu_bg', agentId: 'a1' }] });
+    send('PostToolBatch', { tool_calls: [{ tool_use_id: 'toolu_bg' }, { tool_use_id: 'toolu_o' }] });
+    expect(await record()).toEqual({ ...done, recentTools: null });
+  });
+
+  it('starts over on a new prompt and a new Claude process, and keeps the newest 8', async () => {
+    send('UserPromptSubmit', { prompt: 'go' });
+    for (let i = 1; i <= 10; i++) bash('PreToolUse', `echo ${i}`, { tool_use_id: `toolu_${i}` });
+    expect(await ids()).toEqual(['toolu_3', 'toolu_4', 'toolu_5', 'toolu_6', 'toolu_7', 'toolu_8', 'toolu_9', 'toolu_10']);
+    // The same call again moves to the end instead of being listed twice.
+    bash('PreToolUse', 'echo 3', { tool_use_id: 'toolu_3' });
+    expect((await ids()).slice(-2)).toEqual(['toolu_10', 'toolu_3']);
+    send('UserPromptSubmit', { prompt: 'next' });
+    expect((await record()).recentTools).toBeNull();
+    bash('PreToolUse', 'ls', { tool_use_id: 'toolu_a' });
+    send('SessionStart', { source: 'compact' });
+    expect(await ids()).toEqual(['toolu_a']);
+    send('SessionStart', { source: 'resume' });
+    expect((await record()).recentTools).toBeNull();
+  });
+
+  it("finds a PermissionRequest's call by its tool, agent and input, and names none when it cannot tell", async () => {
+    send('UserPromptSubmit', { prompt: 'go' });
+    bash('PreToolUse', 'npm test', { tool_use_id: 'toolu_t' });
+    bash('PreToolUse', 'npm run lint', { tool_use_id: 'toolu_l' });
+    bash('PermissionRequest', 'npm test', { permission_suggestions: [] });
+    expect(await record()).toMatchObject({ state: 'waiting', wait: { kind: 'permission', toolUseId: 'toolu_t', toolName: 'Bash' } });
+    bash('PostToolUse', 'npm test', { tool_use_id: 'toolu_t' });
+    expect(await record()).toMatchObject({ state: 'working', wait: null });
+    // One call of the tool left: it is the one, even though its input differs (a PreToolUse hook changed it).
+    bash('PermissionRequest', 'npm run lint --fix');
+    expect((await record()).wait).toMatchObject({ toolUseId: 'toolu_l' });
+    bash('PostToolUse', 'npm run lint', { tool_use_id: 'toolu_l' });
+    // Two calls, neither with this input: no id, so any tool event ends the wait, as before.
+    bash('PreToolUse', 'a', { tool_use_id: 'toolu_a' });
+    bash('PreToolUse', 'b', { tool_use_id: 'toolu_b' });
+    bash('PermissionRequest', 'c');
+    const wait = (await record()).wait;
+    expect(wait).toMatchObject({ kind: 'permission', toolName: 'Bash' });
+    expect(wait.toolUseId).toBeUndefined();
+    // No call of the tool at all.
+    send('UserPromptSubmit', { prompt: 'again' });
+    send('PermissionRequest', { tool_name: 'WebFetch', tool_input: { url: 'https://example.com' } });
+    expect((await record()).wait.toolUseId).toBeUndefined();
+  });
+
+  it("keeps a subagent's calls apart from the main session's", async () => {
+    send('UserPromptSubmit', { prompt: 'go' });
+    bash('PreToolUse', 'npm test', { tool_use_id: 'toolu_main' });
+    bash('PreToolUse', 'npm test', { tool_use_id: 'toolu_sub', agent_id: 'a1' });
+    bash('PermissionRequest', 'npm test', { agent_id: 'a1' });
+    expect((await record()).wait).toMatchObject({ toolUseId: 'toolu_sub', agentId: 'a1' });
+    bash('PermissionRequest', 'npm test');
+    expect(await record()).toMatchObject({ wait: { toolUseId: 'toolu_main' }, waitsBelow: [{ toolUseId: 'toolu_sub', agentId: 'a1' }] });
+    // Another subagent has no call of its own to match.
+    bash('PermissionRequest', 'npm test', { agent_id: 'a2' });
+    expect((await record()).wait.toolUseId).toBeUndefined();
+  });
+
+  it("makes one wait of an AskUserQuestion or ExitPlanMode and the PermissionRequest for it, which comes without its id", async () => {
+    const input = { questions: [{ question: 'Which region?' }] };
+    send('UserPromptSubmit', { prompt: 'go' });
+    send('PreToolUse', { tool_name: 'AskUserQuestion', tool_use_id: 'toolu_q', tool_input: input });
+    send('PermissionRequest', { tool_name: 'AskUserQuestion', tool_input: input });
+    expect(await record()).toMatchObject({ state: 'waiting', detail: 'Asking: Which region?', wait: { kind: 'question', toolUseId: 'toolu_q' }, waitsBelow: null });
+    send('PostToolUse', { tool_name: 'AskUserQuestion', tool_use_id: 'toolu_q' });
+    const plan = { plan: '# Plan', planFilePath: '/p.md' };
+    send('PreToolUse', { tool_name: 'ExitPlanMode', tool_use_id: 'toolu_p', tool_input: plan });
+    send('PermissionRequest', { tool_name: 'ExitPlanMode', tool_input: plan });
+    expect(await record()).toMatchObject({ wait: { kind: 'plan', toolUseId: 'toolu_p' }, waitsBelow: null });
+  });
+
+  it("keeps a permission's suggestions, and leaves out large or malformed ones", async () => {
+    const rule = { type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'npm test' }], behavior: 'allow', destination: 'localSettings' };
+    send('UserPromptSubmit', { prompt: 'go' });
+    bash('PreToolUse', 'npm test', { tool_use_id: 'toolu_1' });
+    bash('PermissionRequest', 'npm test', { permission_suggestions: [rule] });
+    expect((await record()).wait).toMatchObject({ toolUseId: 'toolu_1', suggestions: [rule] });
+    // Kept when another wait goes on top of it, and back on top once that one is answered.
+    send('PermissionRequest', { tool_name: 'Read', tool_use_id: 'toolu_r', agent_id: 'a1', tool_input: { file_path: '/etc/hosts' } });
+    expect((await record()).waitsBelow).toEqual([expect.objectContaining({ toolUseId: 'toolu_1', suggestions: [rule] })]);
+    send('PostToolUse', { tool_name: 'Read', tool_use_id: 'toolu_r', agent_id: 'a1' });
+    expect((await record()).wait).toMatchObject({ toolUseId: 'toolu_1', suggestions: [rule] });
+    const big = { ...rule, rules: [{ toolName: 'Bash', ruleContent: 'x'.repeat(5000) }] };
+    for (const s of [[big], [rule, 'junk'], 'junk', Array.from({ length: 9 }, () => rule)]) {
+      send('UserPromptSubmit', { prompt: 'again' });
+      bash('PermissionRequest', 'npm test', { permission_suggestions: s });
+      expect((await record()).wait).not.toHaveProperty('suggestions');
+    }
+  });
+
+  it('records the permission mode, keeps it through events without one, and forgets it at a session boundary', async () => {
+    send('SessionStart', { source: 'startup', permission_mode: 'default' });
+    expect((await record()).permissionMode).toBe('default');
+    send('UserPromptSubmit', { prompt: 'go', permission_mode: 'plan' });
+    expect((await record()).permissionMode).toBe('plan');
+    send('Notification', { message: 'Claude is waiting for your input', notification_type: 'idle_prompt' });
+    send('Stop', { permission_mode: 'junk' });
+    expect((await record()).permissionMode).toBe('plan');
+    send('UserPromptSubmit', { prompt: 'go', permission_mode: 'manual' });
+    expect((await record()).permissionMode).toBe('default');
+    send('UserPromptSubmit', { prompt: 'go', permission_mode: 'bypassPermissions' });
+    expect((await record()).permissionMode).toBe('bypassPermissions');
+    send('SessionStart', { source: 'clear' });
+    expect((await record()).permissionMode).toBeNull();
+  });
+});
+
 describe('refreshHookScript', () => {
   let home: string;
   beforeEach(async () => {
@@ -973,6 +1220,22 @@ describe('refreshHookScript', () => {
     expect(await refreshHookScript(join(home, '.claude'))).toBe(false);
   });
 
+  it('refreshes both scripts, each only when installed', async () => {
+    const dir = join(home, '.claude', 'devdesk');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'devdesk_hook.py'), HOOK_SCRIPT);
+    expect(await refreshHookScript(join(home, '.claude'))).toBe(false);
+    expect(await readdir(dir)).toEqual(['devdesk_hook.py']);
+    await writeFile(join(dir, 'devdesk_answer.py'), '# devdesk-answer-version: 200\n');
+    await writeFile(join(dir, 'devdesk_hook.py'), '# old version\n');
+    expect(await refreshHookScript(join(home, '.claude'))).toBe(true);
+    expect(await readFile(join(dir, 'devdesk_answer.py'), 'utf8')).toBe(ANSWER_SCRIPT);
+    expect(await readFile(join(dir, 'devdesk_hook.py'), 'utf8')).toBe(HOOK_SCRIPT);
+    expect(await refreshHookScript(join(home, '.claude'))).toBe(false);
+    await writeFile(join(dir, 'devdesk_answer.py'), '# devdesk-answer-version: 999\n');
+    expect(await refreshHookScript(join(home, '.claude'))).toBe(false);
+  });
+
   it("leaves a newer script alone (the other DevDesk Claude version's), also when installing hooks", async () => {
     const script = join(home, '.claude', 'devdesk', 'devdesk_hook.py');
     await mkdir(join(home, '.claude', 'devdesk'), { recursive: true });
@@ -986,6 +1249,8 @@ describe('refreshHookScript', () => {
 
 describe('hook script versions', () => {
   it('says its version in its second line', () => {
+    expect(HOOK_SCRIPT_VERSION).toBe(202);
+    expect(HOOK_SCRIPT.split('\n')[1]).toBe('# devdesk-hook-version: 202');
     expect(HOOK_SCRIPT.split('\n')[1]).toBe(`# devdesk-hook-version: ${HOOK_SCRIPT_VERSION}`);
     expect(hookScriptVersion(HOOK_SCRIPT)).toBe(HOOK_SCRIPT_VERSION);
     expect(hookScriptVersion('#!/usr/bin/env python3\nimport json\n')).toBe(0);

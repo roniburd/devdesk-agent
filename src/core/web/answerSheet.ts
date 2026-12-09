@@ -1,3 +1,4 @@
+import type { PermissionOptionKind } from '../acp';
 import { parseObject } from '../json';
 import { truncate } from '../text';
 import { type ScreenDialog, sameText } from './dialogScreen';
@@ -69,15 +70,43 @@ export function riskyChoice(label: string): boolean {
   return /\bauto mode\b|\bbypass\b|\baccept edits\b|\bdon'?t ask again\b|\bdo not ask again\b|\balways allow\b|\ballow all\b|\bduring this session\b|\bfor this session\b|\bfrom now on\b|\bpermanently\b/i.test(l);
 }
 
+/**
+ * The ACP kind of each row of a permission prompt, by its place and its first word, when the session's hook record
+ * names the call the prompt is about (`structured`); undefined otherwise. The first row is `allow_once` when it says
+ * only "Yes". A row that starts with "No" is `reject_once`. Every other row grants more than this call
+ * (`allow_always`): don't ask again, always allow, switch to auto mode or to accepting edits.
+ */
+export function rowKinds(labels: string[], structured: boolean): PermissionOptionKind[] | undefined {
+  if (!structured) return undefined;
+  return labels.map((raw, i) => {
+    const l = raw.replace(/\s+/g, ' ').trim();
+    if (/^no\b/i.test(l)) return 'reject_once';
+    return i === 0 && /^yes[.!]?$/i.test(l) ? 'allow_once' : 'allow_always';
+  });
+}
+
+/** What the session's hook record says about the call a dialog waits on (`SessionCard.waitToolUseId`, `waitSuggestions`). */
+export interface SheetHints {
+  toolUseId?: string;
+  suggestions?: unknown[];
+}
+
 /** `options` with the risky ones marked (`confirm`). */
 const marked = (options: SheetOption[]): SheetOption[] => options.map((o) => (riskyChoice(o.label) ? { ...o, confirm: true as const } : o));
+
+/** `options` with their kinds and ids, a row that grants more than this call marked (`confirm`); `marked` without kinds. */
+function kinded(options: SheetOption[], kinds: PermissionOptionKind[] | undefined): SheetOption[] {
+  if (!kinds) return marked(options);
+  return options.map((o, i) => ({ ...o, kind: kinds[i], optionId: `o${i}`, ...(kinds[i] === 'allow_always' || riskyChoice(o.label) ? { confirm: true as const } : {}) }));
+}
 
 /** The tab bar's header for a question: Claude Code may cut a long one short. */
 const sameHeader = (screen: string, header: string) => sameText(screen, header) || (screen.length >= 4 && header.toLowerCase().startsWith(screen.replace(/…$/, '').toLowerCase()));
 
 /**
  * Whether the screen shows these questions: its tab bar has their headers (then Submit), and the question showing is
- * one of them with its options first, then "Type something" and "Chat about this" (or the review of the answers).
+ * one of them with its options first, then its text row (`Type something.`, from 2.1.339 `Type something else`, or
+ * the text typed there), and in 2.1.330 to 2.1.337 "Chat about this" last; or the review of the answers.
  */
 export function screenShowsQuestions(d: ScreenDialog, qs: readonly SheetQuestion[]): boolean {
   // One question alone has a tab of its own and no Submit tab (and no review).
@@ -87,8 +116,16 @@ export function screenShowsQuestions(d: ScreenDialog, qs: readonly SheetQuestion
   const q = qs.find((x) => d.question !== undefined && sameText(x.question, d.question));
   if (!q) return false;
   const n = q.options.length;
-  return d.options.length === n + 2 && q.options.every((o, i) => sameText(d.options[i].label, o.label)) && /^chat about/i.test(d.options[n + 1].label);
+  if (!q.options.every((o, i) => sameText(d.options[i]?.label ?? '', o.label))) return false;
+  return d.options.length === n + 1 || (d.options.length === n + 2 && chatRow(d, n) === n + 1);
 }
+
+/**
+ * The row of "Chat about this" on a question with `n` options, or -1: Claude Code 2.1.330 to 2.1.337 draw it right
+ * under the text row (row `n + 1`), and 2.1.339 none. Only that row counts, so an option of the question's own that
+ * starts with "Chat about" is never taken for it.
+ */
+export const chatRow = (d: ScreenDialog, n: number): number => (/^chat about/i.test(d.options[n + 1]?.label ?? '') ? n + 1 : -1);
 
 /**
  * The row of a plan's approval that takes what to change: by its label (`Tell Claude what to change`, `No, keep
@@ -120,28 +157,47 @@ export function toolCall(t: PendingTool): SheetCall {
   return call;
 }
 
-/** Whether the screen's dialog is about this call: its command's first line, or its file's name, shows above the rows. */
-function dialogIsAbout(d: ScreenDialog, t: PendingTool): boolean {
+/**
+ * Whether the screen's dialog is about this call: its command's first line, its file's name, or its URL's host shows
+ * above the rows; for any other call, its tool's name.
+ */
+export function dialogIsAbout(d: ScreenDialog, t: PendingTool): boolean {
   const head = d.head.join('\n');
   const command = str(t.input.command).trim().split('\n')[0];
   if (command) return head.includes(command.slice(0, 60));
   const path = str(t.input.file_path) || str(t.input.notebook_path) || str(t.input.path);
   if (path) return head.includes(path.split('/').pop()!);
+  const host = hostOf(str(t.input.url));
+  if (host) return head.includes(host);
   return head.toLowerCase().includes(t.name.toLowerCase());
+}
+
+/** The host of `url`, or '' when it is not a URL with one. */
+function hostOf(url: string): string {
+  try {
+    return url ? new URL(url).hostname : '';
+  } catch {
+    return '';
+  }
 }
 
 const NOT_BODY = /^(tip:|esc to|enter to)/i;
 
 /**
  * The sheet for the open dialog `d` (undefined when none can be made: the page shows the dialog keys):
- * - AskUserQuestion waiting, and the screen shows its questions: its questions.
+ * - AskUserQuestion waiting, and the screen shows its questions: its questions (`noChat` when the screen offers no
+ *   "Chat about this", as from Claude Code 2.1.339).
  * - ExitPlanMode waiting, and the screen shows a list without tabs with a row that takes what to change
  *   (`feedbackChoice`): the plan (`planText`, its plan file as Claude Code shows it, else the call's input), with the
  *   screen's choices. Such a dialog without the call in the transcript yet (`isPlanApproval`): a `wait`.
- * - Else a list of two rows or more: the screen's rows, its first line as title and its last as the question, the
- *   tool call it asks about when one is waiting and the screen names it.
+ * - Else a list of two rows or more: the screen's rows, its first line as title and its last as the question, and the
+ *   tool call it asks about: one waiting that the screen names (`dialogIsAbout`). When that call is the one the hook
+ *   record names (`hints.toolUseId`) and the screen names no other call waiting, each row also gets its ACP kind
+ *   (`rowKinds`) and an id (`o<index>`), and every row that grants more than this call asks for a second tap. The
+ *   record names its newest prompt, which need not be the one on screen (two calls can ask at once), so its call is
+ *   never taken without the screen's word for it. The folder-trust dialog never takes a call from the hook record.
  */
-export function answerSheet(pending: readonly PendingTool[], d: ScreenDialog | undefined, planText?: string): AnswerSheet | undefined {
+export function answerSheet(pending: readonly PendingTool[], d: ScreenDialog | undefined, planText?: string, hints?: SheetHints): AnswerSheet | undefined {
   if (!d || d.options.length < 2) return undefined;
   // Every key names the calls waiting (and a waiting plan's text): a new call, or a revised plan, is a new sheet,
   // whatever the screen looks like.
@@ -155,10 +211,15 @@ export function answerSheet(pending: readonly PendingTool[], d: ScreenDialog | u
     if (!screenShowsQuestions(d, questions)) return undefined;
     // One question with one choice answers with a tap: its risky choices take two.
     const shown = questions.length === 1 && !questions[0].multiSelect ? [{ ...questions[0], options: marked(questions[0].options) }] : questions;
-    return { kind: 'question', key: `q:${ask.id}:${hash(JSON.stringify(questions))}:${waitingFor}`, tool: ask.id, questions: shown };
+    // 2.1.339's layout (its `Ask` tab bar) has no "Chat about this", on a question or on the review.
+    const noChat = d.tabStyle === 'ask';
+    return { kind: 'question', key: `q:${ask.id}:${hash(JSON.stringify(questions))}:${waitingFor}`, tool: ask.id, questions: shown, ...(noChat ? { noChat: true as const } : {}) };
   }
   const options: SheetOption[] = d.options.map((o) => ({ label: o.label, ...(o.more.length ? { description: o.more.join(' ') } : {}) }));
-  const about = pending.find((t) => t.name !== 'AskUserQuestion' && t.name !== 'ExitPlanMode' && dialogIsAbout(d, t));
+  const asksPermission = (t: PendingTool) => t.name !== 'AskUserQuestion' && t.name !== 'ExitPlanMode';
+  const onScreen = pending.filter((t) => asksPermission(t) && dialogIsAbout(d, t));
+  const named = hints?.toolUseId && !isTrustDialog(d) && onScreen.length === 1 && onScreen[0].id === hints.toolUseId ? onScreen[0] : undefined;
+  const about = named ?? onScreen[0];
   // A plan's approval is told by the ExitPlanMode call waiting and the dialog's rows (one takes what to change), not by
   // its wording, which Claude Code changes (2.1.337 asks only "Would you like to proceed?").
   const planLike = !about && !d.tabs && (exit ? feedbackChoice(d.options) !== undefined : isPlanApproval(d));
@@ -189,7 +250,7 @@ export function answerSheet(pending: readonly PendingTool[], d: ScreenDialog | u
     title,
     ...(prompt ? { prompt } : {}),
     body: about ? [] : body.slice(0, 12),
-    options: marked(options),
+    options: kinded(options, rowKinds(options.map((o) => o.label), !!named)),
     ...(about ? { call: toolCall(about) } : {}),
   };
 }

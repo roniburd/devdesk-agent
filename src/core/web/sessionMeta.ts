@@ -88,3 +88,17 @@ export function sessionMeta(lines: readonly string[], capture: string): SessionM
   if (pct !== undefined) meta.contextPct = pct;
   return Object.keys(meta).length ? meta : undefined;
 }
+
+/**
+ * The Claude Code version the newest transcript line names (`"version":"2.1.339"`), as the answer hook reads it; any
+ * suffix is dropped. Undefined when no line names one.
+ */
+export function transcriptClaudeVersion(lines: readonly string[]): string | undefined {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].includes('"version"')) continue;
+    const v = (parseObject(lines[i]) as { version?: unknown } | undefined)?.version;
+    const m = typeof v === 'string' ? /^\d+\.\d+\.\d+/.exec(v) : null;
+    if (m) return m[0];
+  }
+  return undefined;
+}

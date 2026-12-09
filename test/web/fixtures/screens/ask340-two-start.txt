@@ -1,0 +1,11 @@
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Size   Toppings   Submit
+
+  What size would you like?
+  ❯ 1. Small
+       A compact portion.
+    2. Large
+       A generous portion.
+    3. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel

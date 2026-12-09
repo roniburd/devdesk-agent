@@ -1,5 +1,6 @@
 import { chmod, constants, copyFile, lstat, readdir, readFile, realpath, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { ANSWER_HOOK_TIMEOUT_S, ANSWER_SCRIPT, ANSWER_SCRIPT_NAME, answerHookApplies, answerHookCommand, replacesAnswerScript } from './answerHook';
 import { writeFileAtomic } from './atomicWrite';
 import { withFileLock } from './fileLock';
 import { readTextIfExists } from './json';
@@ -67,7 +68,7 @@ export function hookEvents(version?: string): string[] {
  * v1's script over v2's. Bump it with every change to the script: v1 (the `v1` branch) counts in the 100s, v2 (`main`)
  * in the 200s, as v2's script handles every event and record v1's does.
  */
-export const HOOK_SCRIPT_VERSION = 201;
+export const HOOK_SCRIPT_VERSION = 202;
 
 const HOOK_VERSION_LINE = /^# devdesk-hook-version: (\d+)$/m;
 
@@ -88,7 +89,7 @@ export function replacesHookScript(installed: string | undefined, ours = HOOK_SC
  * path; always exits 0 and prints nothing.
  */
 export const HOOK_SCRIPT = String.raw`#!/usr/bin/env python3
-# devdesk-hook-version: 201
+# devdesk-hook-version: 202
 """DevDesk Agents: records Claude Code session state for the VS Code Claude Sessions panel."""
 import json
 import os
@@ -277,6 +278,8 @@ def wait_frame(value):
     for key in ('toolUseId', 'toolName', 'agentId', 'elicitation'):
         if short_id(value.get(key)):
             frame[key] = short_id(value.get(key))
+    if isinstance(value.get('suggestions'), list):
+        frame['suggestions'] = value['suggestions']
     return frame
 
 
@@ -333,6 +336,86 @@ def settled_ids(data, event, tool_use):
     if event in ('PostToolUse', 'PostToolUseFailure') and tool_use:
         return {tool_use}
     return set()
+
+
+# How many tool calls a record remembers (recentTools), newest last. A PermissionRequest comes without its tool_use_id,
+# so the script finds its call among these (match_recent).
+MAX_RECENT = 8
+# The permission modes a hook's permission_mode names. Some Claude Code versions call the default mode 'manual'.
+PERMISSION_MODES = ('default', 'plan', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions')
+# The permission suggestions a wait keeps: at most this many entries, and at most this many bytes of JSON.
+MAX_SUGGESTIONS = 8
+MAX_SUGGESTIONS_BYTES = 4096
+
+
+def input_key(v):
+    """
+    A short hash of a tool input, to tell a PermissionRequest's call among PreToolUse's. Any other DevDesk hook script
+    that matches calls by this key must compute it exactly this way. hashlib is imported here, as only PreToolUse and
+    PermissionRequest need it.
+    """
+    import hashlib
+    return hashlib.sha1(json.dumps(v, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def input_key_or_none(v):
+    """input_key of a tool input, or None when it cannot be hashed (a lone surrogate in a string)."""
+    try:
+        return input_key(v)
+    except Exception:
+        return None
+
+
+def recent_tools(prev):
+    """
+    The tool calls the record says started and have not finished, oldest first: {id, name, agentId?, inputKey, at}.
+    Malformed entries are dropped.
+    """
+    value = prev.get('recentTools')
+    out = []
+    for e in value if isinstance(value, list) else []:
+        if not isinstance(e, dict) or not short_id(e.get('id')) or not short_id(e.get('name')):
+            continue
+        entry = {'id': short_id(e['id']), 'name': short_id(e['name']),
+                 'inputKey': e['inputKey'][:16] if isinstance(e.get('inputKey'), str) else '', 'at': ms_or_none(e.get('at')) or 0}
+        if short_id(e.get('agentId')):
+            entry['agentId'] = short_id(e['agentId'])
+        out.append(entry)
+    return out[-MAX_RECENT:]
+
+
+def match_recent(recent, name, agent, key):
+    """
+    The tool_use_id of the call a PermissionRequest is about: the newest call of tool name by the same agent (None: the
+    main session) with the same input. Failing that, the only call of that tool by that agent (a PreToolUse hook may
+    have changed its input). None when there is no such call, or more than one.
+    """
+    same = [e for e in recent if e['name'] == name and e.get('agentId') == agent]
+    exact = [e for e in same if key and e['inputKey'] == key]
+    if exact:
+        return exact[-1]['id']
+    return same[0]['id'] if len(same) == 1 else None
+
+
+def suggestions_of(value):
+    """A PermissionRequest's permission_suggestions, when they are a short list of objects; else None."""
+    if not isinstance(value, list) or not value or len(value) > MAX_SUGGESTIONS or not all(isinstance(s, dict) for s in value):
+        return None
+    try:
+        size = len(json.dumps(value, separators=(',', ':')).encode())
+    except Exception:
+        return None
+    return value if size <= MAX_SUGGESTIONS_BYTES else None
+
+
+def permission_mode(data, prev, same_session):
+    """The session's permission mode: the event's, else the record's (a session boundary starts with none)."""
+    mode = data.get('permission_mode')
+    mode = 'default' if mode == 'manual' else mode
+    if mode in PERMISSION_MODES:
+        return mode
+    kept = prev.get('permissionMode') if same_session else None
+    return kept if kept in PERMISSION_MODES else None
 
 
 # The events that only change the subagent roster, never what the session itself shows.
@@ -491,6 +574,28 @@ def main():
     waits, base = open_waits(prev)
     tool_use, agent = short_id(data.get('tool_use_id')), short_id(data.get('agent_id'))
     new_wait = None
+    same_session = prev.get('sessionId') == sid
+    mode = permission_mode(data, prev, same_session)
+    # The calls started and not finished: PreToolUse adds one, the Post events end theirs, a new prompt starts over.
+    recent = recent_tools(prev) if same_session else []
+    recent_before = list(recent)
+    settled = settled_ids(data, event, tool_use)
+    if settled:
+        recent = [e for e in recent if e['id'] not in settled]
+    if event == 'PreToolUse' and tool_use and short_id(data.get('tool_name')):
+        entry = {'id': tool_use, 'name': short_id(data.get('tool_name')), 'inputKey': input_key_or_none(tool_input) or '', 'at': now}
+        if agent:
+            entry['agentId'] = agent
+        recent = ([e for e in recent if e['id'] != tool_use] + [entry])[-MAX_RECENT:]
+
+    def keep_recent():
+        """
+        On a tool event that changes nothing else the record shows, still writes what it did to recentTools: a
+        PermissionRequest after it must find the call.
+        """
+        if same_session and recent != recent_before:
+            prev['recentTools'] = recent or None
+            write_json(path, prev)
     if event == 'UserPromptSubmit' and COMPACT_CONTINUATION.match(str(data.get('prompt') or '')):
         # The summary Claude Code submits after compacting: not a prompt of the user's, and no new turn.
         return
@@ -503,6 +608,7 @@ def main():
             prompt = submitted[:300]
         state, detail = 'working', 'Thinking'
         waits = []
+        recent = []
     elif event in ('PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PostToolBatch'):
         if event == 'PreToolUse' and tool in WAIT_TOOLS:
             new_wait = {'kind': WAIT_TOOLS[tool], 'detail': wait_detail(tool, tool_input, cwd)}
@@ -512,7 +618,6 @@ def main():
         else:
             # A wait ends when its own tool call does, or (PreToolUse) when the agent that asked moves on. A parallel
             # tool finishing, or another agent's activity, leaves it waiting.
-            settled = settled_ids(data, event, tool_use)
             # An MCP form ends only with its result (a parallel tool can start while it is open).
             def over(w):
                 return w.get('toolUseId') in settled or (event == 'PreToolUse' and w.get('agentId') == agent and not w.get('elicitation'))
@@ -521,6 +626,7 @@ def main():
             state, detail = 'waiting', new_wait['detail']
         elif waits:
             if not ended:
+                keep_recent()
                 return
             state, detail = 'waiting', waits[-1]['detail']
         elif ended and base:
@@ -531,14 +637,22 @@ def main():
             state, detail = 'working', 'Thinking' if event == 'PostToolBatch' else tool_detail(tool, tool_input, cwd)
         elif event == 'PostToolBatch' or (agent and prev.get('state') in ('done', 'idle', 'blocked')):
             # Nothing waited; a background subagent's tools do not make a finished session working again.
+            keep_recent()
             return
         else:
             state, detail = 'working', tool_detail(tool, tool_input, cwd)
     elif event == 'PermissionRequest':
+        if not tool_use:
+            # Claude Code sends a PermissionRequest without its tool_use_id: find the call among those PreToolUse saw.
+            tool_use = match_recent(recent, str(data.get('tool_name') or ''), agent, input_key_or_none(tool_input))
         if tool_use and any(w.get('toolUseId') == tool_use for w in waits):
             # Claude Code asks permission for AskUserQuestion and ExitPlanMode too: the question or plan stays one.
             return
         new_wait = {'kind': WAIT_TOOLS.get(tool, 'permission'), 'detail': wait_detail(tool, tool_input, cwd)}
+        # The rules and mode changes Claude Code offers to grant with this permission (its "don't ask again" rows).
+        suggestions = suggestions_of(data.get('permission_suggestions'))
+        if suggestions:
+            new_wait['suggestions'] = suggestions
         state, detail = 'waiting', new_wait['detail']
     elif event == 'Elicitation':
         # An MCP server's input form, inside a tool call or outside any turn: the session waits for your input.
@@ -651,7 +765,7 @@ def main():
         'state': state,
         'detail': detail,
         # What a waiting session waits on: kind (question, plan, permission, elicitation), toolUseId, toolName, agentId,
-        # elicitation (which MCP form).
+        # elicitation (which MCP form), suggestions (a permission's permission_suggestions).
         'wait': waits[-1] if waits else None,
         'waitsBelow': waits[:-1] or None,
         'stateBeforeWait': base,
@@ -665,6 +779,10 @@ def main():
         'sessionStartedAt': now if boundary else prev.get('sessionStartedAt') if isinstance(prev.get('sessionStartedAt'), int) else None,
         # The live subagent roster (see roster_of); kept until a new Claude process starts the session.
         'subagents': roster_of(prev) or None,
+        # The tool calls started and not finished, newest last (see recent_tools), and the permission mode the hooks
+        # last reported (default, plan, acceptEdits, auto, dontAsk, bypassPermissions).
+        'recentTools': recent or None,
+        'permissionMode': mode,
         'updatedAt': now,
     }
     write_json(path, record)
@@ -773,13 +891,56 @@ export function addHooks(settings: Settings, command: string, events: readonly s
   return next;
 }
 
+/** The answer hook's entries (`devdesk_answer.py`), which `isOurs` does not match: a v1 window never touches them. */
+const isAnswer = (h: unknown): boolean => typeof (h as HookEntry)?.command === 'string' && (h as HookEntry).command!.includes(ANSWER_SCRIPT_NAME);
+
+/** Drops the answer hook's entries `keep` rejects (all by default); groups left empty go too, other hooks stay. */
+function dropAnswers(groups: HookGroup[], keep: (h: HookEntry) => boolean = () => false): HookGroup[] {
+  return groups.flatMap((g) => {
+    if (!Array.isArray(g?.hooks) || !g.hooks.some(isAnswer)) return [g];
+    const kept = g.hooks.filter((h) => !isAnswer(h) || keep(h));
+    if (kept.length === g.hooks.length) return [g];
+    return kept.length ? [{ ...g, hooks: kept }] : [];
+  });
+}
+
+const isAnswerEntry = (command: string) => (h: HookEntry): boolean => h.type === 'command' && h.command === command && h.timeout === ANSWER_HOOK_TIMEOUT_S;
+
+/** True when PermissionRequest has the answer hook's entry with exactly `command` and its timeout. */
+export function hasAnswerHook(settings: Settings, command: string): boolean {
+  const groups = hookMap(settings)?.PermissionRequest;
+  return Array.isArray(groups) && (groups as HookGroup[]).some((g) => Array.isArray(g?.hooks) && g.hooks.some(isAnswerEntry(command)));
+}
+
+/**
+ * Ensures PermissionRequest has one answer hook entry running `command` when Claude Code `claudeVersion` takes answers
+ * from it (`answerHookApplies`), and none otherwise: other answer hook entries (another state dir, an older format)
+ * are dropped, an exact one is kept where it is, and other hooks stay. Its timeout is ANSWER_HOOK_TIMEOUT_S, as the
+ * hook waits for web access for as long as the prompt is open.
+ */
+export function addAnswerHook(settings: Settings, command: string, claudeVersion: string | undefined): Settings {
+  const next = structuredClone(settings);
+  const hooks = hookMap(next) ?? {};
+  const wanted = answerHookApplies(claudeVersion);
+  if (!wanted && !Array.isArray(hooks.PermissionRequest)) return next;
+  const groups = dropAnswers(Array.isArray(hooks.PermissionRequest) ? (hooks.PermissionRequest as HookGroup[]) : [], (h) => wanted && isAnswerEntry(command)(h));
+  if (wanted && !groups.some((g) => Array.isArray(g?.hooks) && g.hooks.some(isAnswerEntry(command)))) {
+    groups.push({ hooks: [{ type: 'command', command, timeout: ANSWER_HOOK_TIMEOUT_S }] });
+  }
+  if (groups.length) hooks.PermissionRequest = groups;
+  else delete hooks.PermissionRequest;
+  next.hooks = hooks;
+  return next;
+}
+
+/** Drops every DevDesk entry, the status hook's and the answer hook's, from every event; other hooks stay. */
 export function removeHooks(settings: Settings): Settings {
   const next = structuredClone(settings);
   const hooks = hookMap(next);
   if (!hooks) return next;
   for (const [event, value] of Object.entries(hooks)) {
     if (!Array.isArray(value)) continue;
-    const groups = dropOurs(value as HookGroup[]);
+    const groups = dropAnswers(dropOurs(value as HookGroup[]));
     if (groups.length) hooks[event] = groups;
     else delete hooks[event];
   }
@@ -877,6 +1038,7 @@ async function writeSettings(path: string, text: string | undefined, settings: S
 }
 
 const scriptFile = (claudeDir: string) => join(claudeDir, 'devdesk', HOOK_SCRIPT_NAME);
+const answerScriptFile = (claudeDir: string) => join(claudeDir, 'devdesk', ANSWER_SCRIPT_NAME);
 
 /**
  * Reads `settings.json`, applies `change` and writes the result, under a lock every window respects (two windows
@@ -892,13 +1054,19 @@ export async function changeSettings(claudeDir: string, now: Date, change: (sett
   });
 }
 
-/** `claudeVersion`: what `claude --version` says (see `hookEvents`); undefined installs only the events every version knows. */
+/**
+ * `claudeVersion`: what `claude --version` says (see `hookEvents`); undefined installs only the events every version
+ * knows, and no answer hook. Writes both scripts (a newer one, another DevDesk Claude version's, stays).
+ */
 export function installHooksInto(claudeDir: string, now: Date, stateDir: string, claudeVersion?: string): Promise<HookFileResult> {
   return changeSettings(claudeDir, now, async (settings) => {
     const script = scriptFile(claudeDir);
     // A newer script (another DevDesk Claude version's) stays: it handles these events too.
     if (replacesHookScript(await readFile(script, 'utf8').catch(() => undefined))) await writeFileAtomic(script, HOOK_SCRIPT, true, 0o755);
-    return addHooks(settings, hookCommand(script, stateDir), hookEvents(claudeVersion));
+    const answer = answerScriptFile(claudeDir);
+    if (replacesAnswerScript(await readFile(answer, 'utf8').catch(() => undefined))) await writeFileAtomic(answer, ANSWER_SCRIPT, true, 0o644);
+    const withStatus = addHooks(settings, hookCommand(script, stateDir), hookEvents(claudeVersion));
+    return addAnswerHook(withStatus, answerHookCommand(answer, stateDir), claudeVersion);
   });
 }
 
@@ -909,8 +1077,9 @@ export function removeHooksFrom(claudeDir: string, now: Date): Promise<HookFileR
 export type HooksStatus = 'installed' | 'outdated' | 'missing';
 
 /**
- * `installed`: every event for `claudeVersion` (see `hookEvents`) runs the expected command for `stateDir`; `outdated`:
- * some other DevDesk entries exist.
+ * `installed`: every event for `claudeVersion` (see `hookEvents`) runs the expected command for `stateDir`, and, when
+ * that Claude Code takes answers from the answer hook, PermissionRequest runs it too and its script is current;
+ * `outdated`: some other DevDesk entries exist.
  */
 export async function readHooksStatus(claudeDir: string, stateDir: string, claudeVersion?: string): Promise<HooksStatus> {
   let settings: Settings;
@@ -919,8 +1088,11 @@ export async function readHooksStatus(claudeDir: string, stateDir: string, claud
   } catch {
     return 'missing';
   }
-  if (hasHooks(settings, hookCommand(scriptFile(claudeDir), stateDir), hookEvents(claudeVersion))) return 'installed';
-  return hasAnyHooks(settings) ? 'outdated' : 'missing';
+  if (!hasHooks(settings, hookCommand(scriptFile(claudeDir), stateDir), hookEvents(claudeVersion))) return hasAnyHooks(settings) ? 'outdated' : 'missing';
+  if (!answerHookApplies(claudeVersion)) return 'installed';
+  const answer = answerScriptFile(claudeDir);
+  if (!hasAnswerHook(settings, answerHookCommand(answer, stateDir))) return 'outdated';
+  return replacesAnswerScript(await readFile(answer, 'utf8').catch(() => undefined)) ? 'outdated' : 'installed';
 }
 
 export async function readHooksInstalled(claudeDir: string, stateDir: string, claudeVersion?: string): Promise<boolean> {
@@ -929,19 +1101,25 @@ export async function readHooksInstalled(claudeDir: string, stateDir: string, cl
 
 /**
  * Rewrites an installed hook script that differs from HOOK_SCRIPT and is not newer (`replacesHookScript`), so upgrading
- * the extension upgrades the script without reinstalling hooks. Does nothing when the script was never installed, or
- * is newer (the other DevDesk Claude version's). True if rewritten.
+ * the extension upgrades the script without reinstalling hooks, and the answer script the same way (ANSWER_SCRIPT,
+ * `replacesAnswerScript`). Does nothing for a script that was never installed, or is newer (the other DevDesk Claude
+ * version's). True if either was rewritten.
  */
 export async function refreshHookScript(claudeDir: string): Promise<boolean> {
-  const script = scriptFile(claudeDir);
+  const status = await refreshScript(scriptFile(claudeDir), HOOK_SCRIPT, replacesHookScript, 0o755);
+  const answer = await refreshScript(answerScriptFile(claudeDir), ANSWER_SCRIPT, replacesAnswerScript, 0o644);
+  return status || answer;
+}
+
+async function refreshScript(path: string, ours: string, replaces: (installed: string) => boolean, mode: number): Promise<boolean> {
   let current: string;
   try {
-    current = await readFile(script, 'utf8');
+    current = await readFile(path, 'utf8');
   } catch {
     return false;
   }
-  if (!replacesHookScript(current)) return false;
+  if (!replaces(current)) return false;
   // A unique temporary name: several windows activating at once each rewrite it.
-  await writeFileAtomic(script, HOOK_SCRIPT, true, 0o755);
+  await writeFileAtomic(path, ours, true, mode);
   return true;
 }

@@ -1,0 +1,12 @@
+────────────────────────────────────────────────────────────
+  [1mAsk[0m  Breakfast ✔   Lunchtime ✔   Dinnertime ✔  [1;7m Dessert [0m
+   Submit
+
+  Which dessert option do you prefer?
+  [38;5;153m❯[39m [38;5;246m1.[39m [38;5;153mA[39m
+       [38;5;246mOption A.[39m
+    [38;5;246m2.[39m B
+       [38;5;246mOption B.[39m
+    [38;5;246m3. Type something else[39m
+
+  [38;5;246m←/→[39m [38;5;246mto[39m [38;5;246mswitch[39m [38;5;246m·[39m [38;5;246mEnter[39m [38;5;246mto[39m [38;5;246mselect[39m [38;5;246m·[39m [38;5;246mEsc[39m [38;5;246mto[39m [38;5;246mcancel[39m

@@ -1,3 +1,4 @@
+import type { PermissionOptionKind } from '../acp';
 import type { SessionState } from '../sessions';
 import type { StateLook } from '../stateLooks';
 import type { ClaudeMode } from './claudeMode';
@@ -103,6 +104,8 @@ export interface Turn {
   /** How many lines an Edit or Write added and removed (all of them, not only those `diff` holds). */
   added?: number;
   removed?: number;
+  /** A user turn's: the `msgId` of the send from this user's page that typed it (core/web/sends.ts). */
+  msgId?: string;
 }
 
 /** A run of screen text with one style. Colours: 0–255 (xterm palette) or `#rrggbb`. */
@@ -149,10 +152,38 @@ export interface SessionDetail {
   sheet?: AnswerSheet;
   /** How many numbered rows the open dialog shows (for the dialog keys' digits); absent when none could be read. */
   choices?: number;
-  /** Claude's permission mode, from the status line under its prompt (`claudeMode`); absent when no prompt shows. */
+  /**
+   * Claude's permission mode: from the status line under its prompt (`claudeMode`), else (a dialog covers it) the mode
+   * the session's hooks last reported; absent when neither says.
+   */
   mode?: ClaudeMode;
+  /** Where `mode` came from: the screen, or the hook record. */
+  modeFrom?: 'screen' | 'hook';
   /** The model, effort and context the session runs with, as far as its transcript and screen tell (`sessionMeta`). */
   meta?: SessionMeta;
+  /**
+   * This user's sends that named their tab and themselves and are not in the transcript yet (typed, or queued while
+   * Claude works), oldest first. Always present from a daemon that keeps them; [] after it restarts. A page that
+   * finds it absent (an older daemon) matches its queued replies by their text.
+   */
+  pendingSends?: PendingSend[];
+}
+
+/** A send the daemon typed and has not found in the transcript yet (`SessionDetail.pendingSends`). */
+export interface PendingSend {
+  msgId: string;
+  clientId: string;
+  text: string;
+  /** When the daemon took the send (ms). */
+  at: number;
+}
+
+/**
+ * Why the detail stream (GET api/sessions/<id>/events) ended: `busy` (too many open), `not-found` (no such session in
+ * scope), `ended` (the session ended), `idle` (nobody acted on it for DETAIL_IDLE_MS).
+ */
+export interface DetailEnd {
+  code: 'busy' | 'not-found' | 'ended' | 'idle';
 }
 
 /** What `sessionMeta` (core/web/sessionMeta.ts) reads; each absent when unknown. */
@@ -173,6 +204,10 @@ export interface SheetOption {
   description?: string;
   /** A choice that grants more than this once (auto mode, "don't ask again", bypass permissions): a one-tap sheet asks for a second tap (`riskyChoice`). */
   confirm?: true;
+  /** A permission prompt's row, by ACP's kinds, when the hook record names the call it asks about (`rowKinds`). */
+  kind?: PermissionOptionKind;
+  /** The row's id while it has a kind: `o<index>`. */
+  optionId?: string;
 }
 /** One of an AskUserQuestion's questions, from the tool call's input. */
 export interface SheetQuestion {
@@ -197,7 +232,8 @@ export interface SheetCall {
  * screen, a permission prompt with the tool call it asks about. `key` changes when the sheet does.
  */
 export type AnswerSheet =
-  | { kind: 'question'; key: string; tool: string; questions: SheetQuestion[] }
+  /** `noChat`: the question on screen offers no "Chat about this" (Claude Code 2.1.339 and later), so neither does the page. */
+  | { kind: 'question'; key: string; tool: string; questions: SheetQuestion[]; noChat?: true }
   | { kind: 'plan'; key: string; tool: string; plan: string; options: SheetOption[]; feedback?: number }
   | { kind: 'dialog'; key: string; title: string; prompt?: string; body: string[]; options: SheetOption[]; call?: SheetCall }
   /** A question or plan whose tool call has not reached the transcript yet: the page waits a moment for it. */
@@ -219,9 +255,11 @@ export type AnswerRequest = (
   | { kind: 'chat'; tool: string }
   | { kind: 'plan'; tool: string; choice: number; label: string; text?: string }
   | { kind: 'dialog'; choice: number; label: string }
-) & {
+) & RequestIds & {
   /** The answered sheet's `key`: the daemon refuses the answer when the question or dialog open now has another. */
   sheet: string;
+  /** The second tap on a choice marked `confirm`: a page that sends `clientId` must send it for such a choice. */
+  confirmed?: true;
 };
 
 /** Claude's spinner as core/claudePrompt.ts's `claudeSpinner` reads it; seconds from the hooks' turn start without one. */
@@ -261,7 +299,7 @@ export interface ReadRequest {
 }
 
 /** 1..MAX_TEXT_BYTES (65536) UTF-8 bytes. */
-export interface SendRequest {
+export interface SendRequest extends RequestIds {
   text: string;
 }
 /**
@@ -299,7 +337,7 @@ export const TRAY_KEYS: readonly WebKey[] = ['Escape', 'Up', 'Down', 'Left', 'Ri
  * `tray`: tapped in the Keys tray, where the arrows are meant for whatever shows (a dialog, or Claude's prompt, where
  * ↑ ↓ go through earlier prompts and ← → move the cursor), so they are not refused without a dialog.
  */
-export interface KeyRequest {
+export interface KeyRequest extends RequestIds {
   key: WebKey;
   tray?: boolean;
 }
@@ -358,10 +396,30 @@ export interface NewSessionResponse {
   server: string;
 }
 
-export type ErrorCode = 'bad-request' | 'forbidden' | 'not-found' | 'blocked' | 'ended' | 'too-large' | 'unsupported-type' | 'tmux';
+export type ErrorCode = 'bad-request' | 'forbidden' | 'not-found' | 'blocked' | 'ended' | 'too-large' | 'unsupported-type' | 'tmux' | 'answered';
+/**
+ * Who answered a question or dialog before this answer came (with `code: 'answered'`): a page of web access (`web`; `self`
+ * when it was this tab) or the session's own terminal, by the answer hook or by keys, and when.
+ */
+export interface AnsweredInfo {
+  by: 'web' | 'terminal';
+  via?: 'hook' | 'keys';
+  at: number;
+  self?: true;
+}
 export interface ErrorResponse {
   error: string;
   code: ErrorCode;
+  answered?: AnsweredInfo;
+}
+/**
+ * What names a page tab and one of its requests: `clientId` stays the same in a tab, `msgId` is new for each tap. A
+ * request sent again with both (a retry) gets the first one's answer, and an answer tells the tab's own earlier answer
+ * from another device's. Both optional, so a page loaded before they existed keeps working.
+ */
+export interface RequestIds {
+  clientId?: string;
+  msgId?: string;
 }
 /** A resume that worked: the session runs again (its id stays the session id). */
 export interface ResumeResponse {

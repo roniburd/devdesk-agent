@@ -71,6 +71,17 @@ describe('withRecord', () => {
     expect(withRecord(waiting, rec({ updatedAt: NOW + 1 })).waitKind).toBeUndefined();
   });
 
+  it("takes the wait's tool use and the permission mode from the record, and drops them when it has none", () => {
+    const wait = { kind: 'permission' as const, toolUseId: 'toolu_1', toolName: 'Bash', suggestions: [{ type: 'setMode', mode: 'auto' }] };
+    const waiting = withRecord(
+      card({ state: 'working' }),
+      rec({ event: 'PermissionRequest', state: 'waiting', detail: 'Bash', waitKind: 'permission', wait, permissionMode: 'plan' }),
+    );
+    expect(waiting).toMatchObject({ waitToolUseId: 'toolu_1', waitToolName: 'Bash', waitSuggestions: wait.suggestions, permissionMode: 'plan' });
+    const working = withRecord(waiting, rec({ updatedAt: NOW + 1 }));
+    for (const key of ['waitToolUseId', 'waitToolName', 'waitSuggestions', 'permissionMode']) expect(working).not.toHaveProperty(key);
+  });
+
   it('keeps the prompt when the record has none, and takes asksQuestion from it', () => {
     const next = withRecord(card({ state: 'working' }), rec({ event: 'Stop', state: 'done', detail: 'Shall I?', prompt: undefined, asksQuestion: true }));
     expect(next).toMatchObject({ prompt: 'run the tests', asksQuestion: true });

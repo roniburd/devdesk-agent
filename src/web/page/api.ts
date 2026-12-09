@@ -43,3 +43,44 @@ export async function api<T>(method: 'GET' | 'POST', path: string, body?: unknow
   const error = typeof err?.error === 'string' && err.error ? err.error : (MESSAGES[res.status] ?? `DevDesk answered ${res.status}.`);
   return { status: res.status, error, code: err?.code };
 }
+
+/** Where a tab keeps its id (`clientId`): sessionStorage, so each tab has its own and a reload keeps it. */
+const CLIENT_KEY = 'devdesk.clientId';
+let tabId: string | undefined;
+
+/** `n` random values below `max`, from the browser's crypto when there is one. */
+function randomValues(n: number, max: number): number[] {
+  const out = new Uint32Array(n);
+  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(out);
+  else for (let i = 0; i < n; i++) out[i] = Math.floor(Math.random() * 0x100000000);
+  return [...out].map((v) => v % max);
+}
+
+/**
+ * This tab's id, sent with every answer, key and reply (`RequestIds.clientId`): made once per tab (a UUID without its
+ * dashes, else 32 random hex digits) and kept in sessionStorage.
+ */
+export function clientId(): string {
+  if (tabId) return tabId;
+  let id: string | null = null;
+  try {
+    id = sessionStorage.getItem(CLIENT_KEY);
+  } catch {
+    // Storage may be off: the id then lasts as long as the page.
+  }
+  if (!id || !/^[A-Za-z0-9_-]{8,64}$/.test(id)) {
+    id = typeof globalThis.crypto?.randomUUID === 'function' ? globalThis.crypto.randomUUID().replace(/-/g, '') : randomValues(32, 16).map((v) => v.toString(16)).join('');
+    try {
+      sessionStorage.setItem(CLIENT_KEY, id);
+    } catch {
+      // As above.
+    }
+  }
+  tabId = id;
+  return id;
+}
+
+/** A new request id (`RequestIds.msgId`): the time in base 36 and 8 random base-36 characters. */
+export function newMsgId(): string {
+  return Date.now().toString(36) + randomValues(8, 36).map((v) => v.toString(36)).join('');
+}

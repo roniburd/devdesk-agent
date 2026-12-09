@@ -1,0 +1,12 @@
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Plan
+
+  │ Which weekend activity should we plan with friends in the city park this spring? We want something
+  │ relaxed, easy to organize, and enjoyable for everyone in the group, whatever the weather.
+  ❯ 1. Picnic
+       Relax together with food and blankets.
+    2. Frisbee
+       Play a casual game on the grass.
+    3. Type something else
+
+  ↑/↓ to navigate · Enter to select · Esc to cancel

@@ -92,6 +92,50 @@ describe('parseHookRecord', () => {
     expect(parseHookRecord(JSON.stringify({ ...waiting, wait: null }))).not.toHaveProperty('waitKind');
     expect(parseHookRecord(JSON.stringify({ ...waiting, state: 'working' }))).not.toHaveProperty('waitKind');
   });
+  it('keeps the ids, tool and suggestions of a waiting record and the waits under it, and puts them on the card', () => {
+    const suggestions = [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'npm test' }], behavior: 'allow', destination: 'localSettings' }];
+    const waiting = {
+      ...rec({ state: 'waiting', detail: 'Bash: npm test' }),
+      wait: { kind: 'permission', toolUseId: 'toolu_01AB', toolName: 'Bash', agentId: 'a1.b:c-d', suggestions, detail: 'x', since: 5 },
+      waitsBelow: [{ kind: 'question', toolUseId: 'toolu_00', toolName: 'AskUserQuestion' }, { kind: 'other' }, 'x'],
+      permissionMode: 'acceptEdits',
+    };
+    const parsed = parseHookRecord(JSON.stringify(waiting));
+    expect(parsed?.wait).toEqual({ kind: 'permission', toolUseId: 'toolu_01AB', toolName: 'Bash', agentId: 'a1.b:c-d', suggestions });
+    expect(parsed?.waitsBelow).toEqual([{ kind: 'question', toolUseId: 'toolu_00', toolName: 'AskUserQuestion' }]);
+    expect(parsed?.permissionMode).toBe('acceptEdits');
+    const [card] = buildSessionCards([pane('cc-af2-dp-alarms', '%1')], [parsed!], features, alive);
+    expect(card).toMatchObject({ waitKind: 'permission', waitToolUseId: 'toolu_01AB', waitToolName: 'Bash', waitSuggestions: suggestions, permissionMode: 'acceptEdits' });
+  });
+  it('drops malformed wait ids, suggestions and modes, and waits of a record that no longer waits', () => {
+    const base = { ...rec({ state: 'waiting', detail: 'Asking' }) };
+    const bad = parseHookRecord(
+      JSON.stringify({
+        ...base,
+        wait: { kind: 'question', toolUseId: '../x', toolName: 'a b', agentId: 'x'.repeat(257), suggestions: [1, 2] },
+        waitsBelow: 'x',
+        permissionMode: 'yolo',
+      }),
+    );
+    expect(bad?.wait).toEqual({ kind: 'question' });
+    expect(bad).not.toHaveProperty('waitsBelow');
+    expect(bad).not.toHaveProperty('permissionMode');
+    const many = Array.from({ length: 9 }, () => ({ type: 'setMode', mode: 'auto' }));
+    expect(parseHookRecord(JSON.stringify({ ...base, wait: { kind: 'permission', suggestions: many } }))?.wait).toEqual({ kind: 'permission' });
+    expect(parseHookRecord(JSON.stringify({ ...base, wait: { kind: 'permission', suggestions: [null] } }))?.wait).toEqual({ kind: 'permission' });
+    expect(parseHookRecord(JSON.stringify({ ...base, wait: { kind: 'other', toolUseId: 't' } }))).not.toHaveProperty('wait');
+    const done = parseHookRecord(JSON.stringify({ ...base, state: 'done', wait: { kind: 'question', toolUseId: 't' }, waitsBelow: [{ kind: 'question' }] }));
+    expect(done).not.toHaveProperty('wait');
+    expect(done).not.toHaveProperty('waitsBelow');
+    expect(parseHookRecord(JSON.stringify({ ...rec({}), permissionMode: 'manual' }))?.permissionMode).toBe('default');
+    const [card] = buildSessionCards([pane('cc-af2-dp-alarms', '%1')], [bad!], features, alive);
+    for (const key of ['waitToolUseId', 'waitToolName', 'waitSuggestions', 'permissionMode']) expect(card).not.toHaveProperty(key);
+  });
+  it('parses an old record without the wait fields as before', () => {
+    const old = { ...rec({ state: 'waiting', detail: 'Asking' }), wait: { kind: 'question' } };
+    expect(parseHookRecord(JSON.stringify(old))).toEqual({ ...rec({ state: 'waiting', detail: 'Asking' }), waitKind: 'question', wait: { kind: 'question' } });
+    expect(parseHookRecord(JSON.stringify(rec({})))).toEqual(rec({}));
+  });
   it("reads a blocked record's error kind and how a turn ended, and ignores them otherwise", () => {
     const blocked = { ...rec({ state: 'blocked', detail: 'rate_limit: Too many requests' }), errorKind: 'rate_limit' };
     expect(parseHookRecord(JSON.stringify(blocked))?.errorKind).toBe('rate_limit');

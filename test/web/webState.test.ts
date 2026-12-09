@@ -38,6 +38,9 @@ describe('parseWebState', () => {
     expect(parseWebState(JSON.stringify(up))).toEqual(up);
     const down = { ...state, tunnel: 'down', tunnelError: 'no URL within 60 s' };
     expect(parseWebState(JSON.stringify(down))).toEqual(down);
+    // What the answer hook looks for before it waits.
+    const hooks = { ...state, hookAnswers: true };
+    expect(parseWebState(JSON.stringify(hooks))).toEqual(hooks);
   });
 
   it.each([
@@ -50,6 +53,7 @@ describe('parseWebState', () => {
     ['a bad port', JSON.stringify({ ...state, port: 'x' })],
     ['a bad tunnel', JSON.stringify({ ...state, tunnel: 'maybe' })],
     ['a bad url', JSON.stringify({ ...state, url: 3 })],
+    ['hookAnswers other than true', JSON.stringify({ ...state, hookAnswers: false })],
   ])('rejects %s', (_name, text) => {
     expect(parseWebState(text)).toBeUndefined();
   });

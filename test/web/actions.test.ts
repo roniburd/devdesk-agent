@@ -2,9 +2,13 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { type ActionDeps, answerSession, CLEAR_ROUNDS, detailTurns, endSession, notTaken, PLAN_MAX_BYTES, readPlan, pressKey, type ResumeContext, resumeSession, sendText, sessionDetail, startSession } from '../../src/core/web/actions';
+import { type ActionDeps, answeredElsewhere, answerSession, CLEAR_ROUNDS, detailTurns, endSession, notTaken, PLAN_MAX_BYTES, readPlan, pressKey, type ResumeContext, resumeSession, sendText, sessionDetail, startSession } from '../../src/core/web/actions';
 import { DETAIL_MAX_TAIL_BYTES } from '../../src/core/web/transcript';
 import { answerSheet } from '../../src/core/web/answerSheet';
+import { claim, claimKey, createSettle, paneLockBase, readClaim } from '../../src/core/answerFiles';
+import { readFileSync } from 'node:fs';
+import { planFeedbackMessage } from '../../src/core/web/hookAnswer';
+import type { AnswerRequest } from '../../src/core/web/types';
 import { parseDialog } from '../../src/core/web/dialogScreen';
 import { mkdir, symlink } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
@@ -415,7 +419,7 @@ describe('answerSession', () => {
     expect(sendKeys(none)).toEqual([]);
   });
 
-  it('refuses (409, no key) an answer meant for another prompt with the same choices: the call or the screen differ', async () => {
+  it('refuses (409, no key) an answer meant for another prompt with the same choices, saying the terminal answered the first', async () => {
     const transcript = join(tmp, 's1.jsonl');
     const call = (id: string, command: string) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] } });
     const screenOf = (command: string) => DIALOG_SCREEN.replace(' Do you want', ` Bash command\n ${command}\n Do you want`);
@@ -426,8 +430,21 @@ describe('answerSession', () => {
     await writeFile(transcript, `${call('A', 'date > a.txt')}\n${JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'A', content: 'ok' }] } })}\n${call('B', 'rm -rf build')}`);
     const t = fakeTmux({ capture: screenOf('rm -rf build') });
     const r = await answerSession(card({ transcriptPath: transcript }), { kind: 'dialog', choice: 0, label: 'Yes', sheet: keyA }, 'devdesk', deps(t));
-    expect(r).toMatchObject({ status: 409, body: { error: expect.stringMatching(/^The question changed before your answer was sent/) } });
+    expect(r).toMatchObject({ status: 409, body: { code: 'answered', error: 'Already answered in the terminal.' } });
     expect(sendKeys(t)).toEqual([]);
+  });
+
+  it("answers a sheet whose call came from the hook record: the answer makes the sheet the same way", async () => {
+    const transcript = join(tmp, 'h1.jsonl');
+    const call = (id: string, command: string) => ({ type: 'tool_use', id, name: 'Bash', input: { command } });
+    await writeFile(transcript, JSON.stringify({ type: 'assistant', message: { content: [call('t1', 'rm -rf build'), call('t2', 'ls')] } }));
+    const screen = DIALOG_SCREEN.replace(' Do you want', ' Bash command\n rm -rf build\n Do you want');
+    const hooked = card({ transcriptPath: transcript, state: 'waiting', waitToolUseId: 't1' });
+    const detail = await sessionDetail(hooked, { now: Date.now(), stuckMs: 1, idleMs: 1, unread: new Set(), mode: 'urgency', recentMs: 1, unreadFirst: true, server: 'devdesk' }, deps(fakeTmux({ capture: screen })));
+    const key = detail.status === 200 ? detail.body.sheet!.key : '';
+    expect(key).toContain('d:t1:');
+    const t = stepping([screen, EMPTY_SCREEN]);
+    expect(await answerSession(hooked, { kind: 'dialog', choice: 1, label: 'No', sheet: key }, 'devdesk', deps(t), { timeoutMs: 200 })).toEqual({ status: 200, body: { ok: true } });
   });
 
   it('runs one action at a time in a pane: Esc sent while an answer runs waits for all of it, then is not pressed', async () => {
@@ -460,6 +477,411 @@ describe('answerSession', () => {
 
   it('410 when the session ended', async () => {
     expect(await answerSession(card({ tmuxPane: undefined, tmuxSession: undefined }), { kind: 'dialog', choice: 0, label: 'Yes', sheet: DIALOG_KEY }, 'devdesk', deps(fakeTmux()))).toMatchObject({ status: 410 });
+  });
+});
+
+describe('answerSession with an answers folder: the first answer wins', () => {
+  const DIALOG_KEY = answerSheet([], parseDialog(DIALOG_SCREEN))!.key;
+  const RISKY_SCREEN = [DIALOG_SCREEN.split('\n')[0], ' Do you want to run this command?', ' ❯ 1. Yes', "   2. Yes, and don't ask again for npm test", '   3. No'].join('\n');
+  const RISKY_KEY = answerSheet([], parseDialog(RISKY_SCREEN))!.key;
+  const TAB = 'tab_0123456789';
+  let answers: string;
+  beforeEach(async () => {
+    answers = join(tmp, 'answers');
+    await mkdir(answers, { mode: 0o700 });
+  });
+  /** A tmux whose pane shows `screens[i]` once `i` keys were sent. */
+  const stepping = (screens: string[]): FakeTmux => {
+    const t = fakeTmux();
+    let sent = 0;
+    const run = t.run;
+    t.run = async (args) => {
+      if (args[0] === 'send-keys') sent++;
+      if (args[0] === 'capture-pane') {
+        t.calls.push(args);
+        return fakeTmux({ capture: screens[Math.min(sent, screens.length - 1)] }).run(args);
+      }
+      return run(args);
+    };
+    return t;
+  };
+  const dialog = (over: Partial<AnswerRequest> = {}): AnswerRequest => ({ kind: 'dialog', choice: 1, label: 'No', sheet: DIALOG_KEY, ...over }) as AnswerRequest;
+
+  it('answers and marks the claim done, then says a second answer to the same sheet came too late', async () => {
+    const t = stepping([DIALOG_SCREEN, EMPTY_SCREEN]);
+    expect(await answerSession(card(), dialog({ clientId: TAB }), 'devdesk', deps(t, { answersDir: answers }), { timeoutMs: 200, user: 'ana' })).toEqual({ status: 200, body: { ok: true } });
+    expect(await readClaim(answers, 's1', claimKey(DIALOG_KEY))).toMatchObject({ state: 'done', by: 'web', via: 'keys', user: 'ana', clientId: TAB });
+    // The pane shows no dialog any more: the claim says who answered it.
+    const late = await answerSession(card(), dialog({ clientId: 'other_tab_01' }), 'devdesk', deps(fakeTmux({ capture: EMPTY_SCREEN }), { answersDir: answers }));
+    expect(late).toMatchObject({ status: 409, body: { code: 'answered', error: 'Already answered on another device.', answered: { by: 'web', via: 'keys' } } });
+    const mine = await answerSession(card(), dialog({ clientId: TAB }), 'devdesk', deps(fakeTmux({ capture: EMPTY_SCREEN }), { answersDir: answers }));
+    expect(mine).toMatchObject({ status: 409, body: { code: 'answered', error: 'Already answered.', answered: { self: true } } });
+  });
+
+  it('409 answered, no key, while another answerer holds the claim; self when this tab made it', async () => {
+    await claim(answers, 's1', claimKey(DIALOG_KEY), { state: 'answering', by: 'web', via: 'keys', clientId: TAB });
+    const t = fakeTmux({ capture: DIALOG_SCREEN });
+    expect(await answerSession(card(), dialog({ clientId: 'other_tab_01' }), 'devdesk', deps(t, { answersDir: answers }))).toMatchObject({
+      status: 409,
+      body: { code: 'answered', error: 'Already answered on another device.', answered: { by: 'web' } },
+    });
+    expect(await answerSession(card(), dialog({ clientId: TAB }), 'devdesk', deps(t, { answersDir: answers }))).toMatchObject({ status: 409, body: { answered: { self: true } } });
+    expect(sendKeys(t)).toEqual([]);
+  });
+
+  it('says the terminal answered when the call the sheet was about has its result', async () => {
+    const transcript = join(tmp, 't.jsonl');
+    const call = (id: string, command: string) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] } });
+    const screen = DIALOG_SCREEN.replace(' Do you want', ' Bash command\n date > a.txt\n Do you want');
+    await writeFile(transcript, call('A', 'date > a.txt'));
+    const view = { now: Date.now(), stuckMs: 1, idleMs: 1, unread: new Set<string>(), mode: 'urgency' as const, recentMs: 1, unreadFirst: true, server: 'devdesk' };
+    const a = await sessionDetail(card({ transcriptPath: transcript }), view, deps(fakeTmux({ capture: screen })));
+    const key = a.status === 200 ? a.body.sheet!.key : '';
+    expect(claimKey(key)).toBe('t-A');
+    await writeFile(transcript, `${call('A', 'date > a.txt')}\n${JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'A', content: 'ok' }] } })}`);
+    const r = await answerSession(card({ transcriptPath: transcript }), dialog({ sheet: key, choice: 0, label: 'Yes' }), 'devdesk', deps(fakeTmux({ capture: EMPTY_SCREEN }), { answersDir: answers }));
+    expect(r).toMatchObject({ status: 409, body: { code: 'answered', error: 'Already answered in the terminal.', answered: { by: 'terminal' } } });
+  });
+
+  it('releases the claim when the answer failed with the dialog still open, so another tap can answer', async () => {
+    const stuck = fakeTmux({ capture: DIALOG_SCREEN });
+    expect(await answerSession(card(), dialog({ choice: 0, label: 'Yes' }), 'devdesk', deps(stuck, { answersDir: answers }), { timeoutMs: 100 })).toMatchObject({ status: 409, body: { code: 'blocked' } });
+    expect(await readClaim(answers, 's1', claimKey(DIALOG_KEY))).toBeUndefined();
+    const t = stepping([DIALOG_SCREEN, EMPTY_SCREEN]);
+    expect(await answerSession(card(), dialog(), 'devdesk', deps(t, { answersDir: answers }), { timeoutMs: 200 })).toEqual({ status: 200, body: { ok: true } });
+  });
+
+  it('answers a dialog with the same key again once the first answer by keys closed it', async () => {
+    const first = stepping([DIALOG_SCREEN, EMPTY_SCREEN]);
+    expect(await answerSession(card(), dialog(), 'devdesk', deps(first, { answersDir: answers }), { timeoutMs: 200 })).toMatchObject({ status: 200 });
+    const again = stepping([DIALOG_SCREEN, EMPTY_SCREEN]);
+    expect(await answerSession(card(), dialog(), 'devdesk', deps(again, { answersDir: answers }), { timeoutMs: 200 })).toMatchObject({ status: 200 });
+    expect(sendKeys(again)).toEqual([['send-keys', '-t', '%3', '2']]);
+  });
+
+  it('asks for the second tap of a risky choice from a page that names its tab; takes it from one that does not', async () => {
+    const t = fakeTmux({ capture: RISKY_SCREEN });
+    const risky = dialog({ sheet: RISKY_KEY, choice: 1, label: "Yes, and don't ask again for npm test" });
+    expect(await answerSession(card(), { ...risky, clientId: TAB }, 'devdesk', deps(t, { answersDir: answers }))).toMatchObject({ status: 400, body: { code: 'bad-request', error: 'Tap again to confirm.' } });
+    expect(sendKeys(t)).toEqual([]);
+    expect(await readClaim(answers, 's1', claimKey(RISKY_KEY))).toBeUndefined();
+    const confirmed = stepping([RISKY_SCREEN, EMPTY_SCREEN]);
+    expect(await answerSession(card(), { ...risky, clientId: TAB, confirmed: true }, 'devdesk', deps(confirmed, { answersDir: answers }), { timeoutMs: 200 })).toMatchObject({ status: 200 });
+    const old = stepping([RISKY_SCREEN, EMPTY_SCREEN]);
+    expect(await answerSession(card(), risky, 'devdesk', deps(old), { timeoutMs: 200 })).toMatchObject({ status: 200 });
+    expect(sendKeys(old)).toEqual([['send-keys', '-t', '%3', '2']]);
+  });
+
+  it('409 when another process holds the pane (another daemon, the Claude Board), and nothing is pressed', async () => {
+    await mkdir(join(answers, 'panes'), { recursive: true });
+    await writeFile(`${paneLockBase(answers, 'devdesk', '%3')}.lock`, 'board');
+    const t = fakeTmux({ capture: DIALOG_SCREEN });
+    expect(await pressKey(card(), 'Escape', 'devdesk', deps(t, { answersDir: answers }))).toMatchObject({ status: 409, body: { code: 'blocked', error: expect.stringMatching(/still answering or typing/) } });
+    expect(t.calls).toEqual([]);
+  });
+
+  it('says nothing about who answered when the sheet changed for another reason', async () => {
+    const t = fakeTmux({ capture: DIALOG_SCREEN });
+    expect(await answerSession(card(), dialog({ sheet: 'd::00000000::' }), 'devdesk', deps(t, { answersDir: answers }))).toMatchObject({
+      status: 409,
+      body: { code: 'blocked', error: expect.stringMatching(/^The question changed/) },
+    });
+  });
+});
+
+describe('answerSession through the answer hook', () => {
+  const NONCE = 'feedfacefeedfacefeedfacefeedface';
+  const fixture = (name: string) => readFileSync(join(__dirname, 'fixtures', 'screens', `${name}.txt`), 'utf8');
+  const BASH = fixture('bash-permission');
+  const PLAN = fixture('plan');
+  const view = { now: Date.now(), stuckMs: 1, idleMs: 1, unread: new Set<string>(), mode: 'urgency' as const, recentMs: 1, unreadFirst: true, server: 'devdesk' };
+  const fast = { timeoutMs: 300, hookPickupMs: 200, hookCloseMs: 400, resultWaitMs: 0 };
+  let answers: string;
+  let transcript: string;
+  let screen: string;
+  let lines: string[];
+  let log: string[];
+  beforeEach(async () => {
+    answers = join(tmp, 'answers');
+    await mkdir(join(answers, 's1'), { recursive: true, mode: 0o700 });
+    transcript = join(tmp, 's1.jsonl');
+    log = [];
+  });
+  const call = (id: string, name: string, input: unknown) => JSON.stringify({ type: 'assistant', version: '2.1.339', message: { content: [{ type: 'tool_use', id, name, input }] } });
+  const result = (id: string, content: string, is_error: boolean) => JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content, is_error }] } });
+  const setTranscript = async (...l: string[]) => {
+    lines = l;
+    await writeFile(transcript, l.join('\n'));
+  };
+  /** A pane that shows `screen` (changed by the test's hook), and goes empty after a key when `closesOnKey`. */
+  const pane = (closesOnKey = true): FakeTmux => {
+    const t = fakeTmux();
+    const run = t.run;
+    t.run = async (args) => {
+      if (args[0] === 'send-keys' && closesOnKey) screen = EMPTY_SCREEN;
+      if (args[0] === 'capture-pane') {
+        t.calls.push(args);
+        return fakeTmux({ capture: screen }).run(args);
+      }
+      return run(args);
+    };
+    return t;
+  };
+  const writeRequest = (over: Record<string, unknown> = {}) =>
+    writeFile(
+      join(answers, 's1', `${NONCE}.req.json`),
+      JSON.stringify({
+        v: 1, sessionId: 's1', nonce: NONCE, toolUseId: 'A', toolName: 'Bash', agentId: null, inputKey: null, detail: 'date > when.txt',
+        suggestionCount: 0, suggestionRules: [], permissionMode: 'default', claudeVersion: '2.1.339', pid: process.pid, claudePid: process.pid,
+        tmuxPane: '%3', createdAt: Date.now() - 1000, deadline: Date.now() + 600_000, ...over,
+      }),
+      { mode: 0o600 },
+    );
+  /**
+   * Plays the answer hook: once the claim names the request, it settles it as `settles` says (`empty-then-taken`: makes
+   * the file and writes it after the daemon's pickup window), then runs `then`. Resolves with the claim it saw.
+   */
+  const hook = (settles: 'taken' | 'withdrawn' | 'empty-then-taken' | 'never', then: () => Promise<void> | void = () => undefined) =>
+    (async () => {
+      const end = Date.now() + 3000;
+      while (Date.now() < end) {
+        const raw = await readFile(join(answers, 's1', 't-A.claim.json'), 'utf8').catch(() => '');
+        const c = raw ? (JSON.parse(raw) as { via?: string; nonce?: string; decision?: unknown }) : undefined;
+        if (c?.via === 'hook' && c.nonce === NONCE) {
+          if (settles === 'taken' || settles === 'withdrawn') await createSettle(answers, 's1', NONCE, settles);
+          else if (settles === 'empty-then-taken') {
+            await writeFile(join(answers, 's1', `${NONCE}.settle`), '', { flag: 'wx' });
+            await new Promise((r) => setTimeout(r, 350));
+            await writeFile(join(answers, 's1', `${NONCE}.settle`), 'taken');
+          }
+          if (settles !== 'withdrawn' && settles !== 'never') await then();
+          return c;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return undefined;
+    })();
+  const bashKey = async () => {
+    screen = BASH;
+    await setTranscript(call('A', 'Bash', { command: 'date > when.txt' }));
+    const detail = await sessionDetail(card({ transcriptPath: transcript }), view, deps(pane()));
+    return detail.status === 200 ? detail.body.sheet!.key : '';
+  };
+  /** The card while its hook record waits on the main thread's prompt (tool and call not said). */
+  const waiting = (over: Partial<SessionCard> = {}) => card({ transcriptPath: transcript, state: 'waiting', waitKind: 'permission', ...over });
+  const hookDeps = (t: FakeTmux, over: Partial<ActionDeps> = {}) => deps(t, { answersDir: answers, hookAnswers: true, log: (l) => log.push(l), ...over });
+
+  it('answers through the hook: the claim names the request and its decision, no key is pressed, the claim is done', async () => {
+    const key = await bashKey();
+    await writeRequest();
+    const t = pane();
+    const seen = hook('taken', () => {
+      screen = EMPTY_SCREEN;
+    });
+    const r = await answerSession(waiting(), { kind: 'dialog', choice: 0, label: 'Yes', sheet: key }, 'devdesk', hookDeps(t), fast);
+    expect(r).toEqual({ status: 200, body: { ok: true } });
+    expect(await seen).toMatchObject({ via: 'hook', nonce: NONCE, decision: { behavior: 'allow', kind: 'permission.allow' } });
+    expect(sendKeys(t)).toEqual([]);
+    expect(await readClaim(answers, 's1', 't-A')).toMatchObject({ state: 'done', via: 'hook' });
+    expect(log).toEqual(['answer s1 via hook']);
+  });
+
+  it('withdraws and presses the keys when the hook does not take it in time; the claim then says keys', async () => {
+    const key = await bashKey();
+    await writeRequest();
+    const t = pane();
+    const r = await answerSession(waiting(), { kind: 'dialog', choice: 3, label: 'No', sheet: key }, 'devdesk', hookDeps(t), fast);
+    expect(r).toEqual({ status: 200, body: { ok: true } });
+    expect(readFileSync(join(answers, 's1', `${NONCE}.settle`), 'utf8')).toBe('withdrawn');
+    expect(sendKeys(t)).toEqual([['send-keys', '-t', '%3', '4']]);
+    const c = await readClaim(answers, 's1', 't-A');
+    expect(c).toMatchObject({ state: 'done', via: 'keys' });
+    expect(c).not.toHaveProperty('decision');
+    expect(log).toEqual(['answer s1 via hook->keys']);
+  });
+
+  it('goes down the taken branch when the hook made the settle file before the withdraw', async () => {
+    const key = await bashKey();
+    await writeRequest();
+    const t = pane();
+    const seen = hook('empty-then-taken', () => {
+      screen = EMPTY_SCREEN;
+    });
+    const r = await answerSession(waiting(), { kind: 'dialog', choice: 0, label: 'Yes', sheet: key }, 'devdesk', hookDeps(t), fast);
+    await seen;
+    expect(r).toEqual({ status: 200, body: { ok: true } });
+    expect(sendKeys(t)).toEqual([]);
+    expect(readFileSync(join(answers, 's1', `${NONCE}.settle`), 'utf8')).toBe('taken');
+  });
+
+  it('presses the keys when the hook refused the decision (withdrawn)', async () => {
+    const key = await bashKey();
+    await writeRequest();
+    const t = pane();
+    const seen = hook('withdrawn');
+    const r = await answerSession(waiting(), { kind: 'dialog', choice: 0, label: 'Yes', sheet: key }, 'devdesk', hookDeps(t), fast);
+    await seen;
+    expect(r).toEqual({ status: 200, body: { ok: true } });
+    expect(sendKeys(t)).toEqual([['send-keys', '-t', '%3', '1']]);
+  });
+
+  it('409 and the claim released when the hook took it but the dialog stays open; no keys after that', async () => {
+    const key = await bashKey();
+    await writeRequest();
+    const t = pane();
+    const seen = hook('taken');
+    const r = await answerSession(waiting(), { kind: 'dialog', choice: 0, label: 'Yes', sheet: key }, 'devdesk', hookDeps(t), fast);
+    await seen;
+    expect(r).toMatchObject({ status: 409, body: { code: 'blocked', error: 'Claude did not take the answer; finish on the Screen tab.' } });
+    expect(sendKeys(t)).toEqual([]);
+    expect(await readClaim(answers, 's1', 't-A')).toBeUndefined();
+  });
+
+  const planKey = async () => {
+    screen = PLAN;
+    await setTranscript(call('A', 'ExitPlanMode', { plan: '# Plan: add greet.txt' }));
+    const detail = await sessionDetail(card({ transcriptPath: transcript }), view, deps(pane()));
+    return detail.status === 200 ? detail.body.sheet!.key : '';
+  };
+
+  it("409 when the hook's answer closed the plan but the transcript says it was not taken", async () => {
+    const key = await planKey();
+    await writeRequest({ toolName: 'ExitPlanMode', detail: '# Plan: add greet.txt' });
+    const t = pane();
+    const seen = hook('taken', async () => {
+      screen = EMPTY_SCREEN;
+      await setTranscript(...lines, result('A', "The user doesn't want to proceed with this tool use. User rejected tool use", true));
+    });
+    const r = await answerSession(waiting(), { kind: 'plan', tool: 'A', choice: 1, label: 'Yes, manually approve edits', sheet: key }, 'devdesk', hookDeps(t), { ...fast, resultWaitMs: 500 });
+    expect(await seen).toMatchObject({ decision: { behavior: 'allow', kind: 'plan.approve', setMode: 'default' } });
+    expect(r).toMatchObject({ status: 409, body: { code: 'blocked', error: expect.stringMatching(/^Claude did not take the answer: Plan not approved/) } });
+    expect(await readClaim(answers, 's1', 't-A')).toBeUndefined();
+  });
+
+  it("sends a plan's feedback through the hook as a deny that reads as the user's words", async () => {
+    const key = await planKey();
+    await writeRequest({ toolName: 'ExitPlanMode', detail: '# Plan: add greet.txt' });
+    const t = pane();
+    const seen = hook('taken', async () => {
+      screen = EMPTY_SCREEN;
+      await setTranscript(...lines, result('A', planFeedbackMessage('use beta'), true));
+    });
+    const req: AnswerRequest = { kind: 'plan', tool: 'A', choice: 2, label: 'Tell Claude what to change', text: 'use beta', sheet: key };
+    expect(await answerSession(waiting(), req, 'devdesk', hookDeps(t), { ...fast, resultWaitMs: 500 })).toEqual({ status: 200, body: { ok: true } });
+    expect(await seen).toMatchObject({ decision: { behavior: 'deny', kind: 'plan.feedback', message: planFeedbackMessage('use beta') } });
+    expect(sendKeys(t)).toEqual([]);
+  });
+
+  /** The sheet's key for Claude Code 2.1.340's questions `questions` (call A) on screen `name` (test/web/fixtures/screens). */
+  const askKey = async (name: string, questions: unknown[]) => {
+    screen = fixture(name);
+    await setTranscript(call('A', 'AskUserQuestion', { questions }));
+    const detail = await sessionDetail(card({ transcriptPath: transcript }), view, deps(pane()));
+    return detail.status === 200 ? detail.body.sheet : undefined;
+  };
+  const SIZE = [
+    { question: 'What size would you like?', header: 'Size', multiSelect: false, options: [{ label: 'Small' }, { label: 'Large' }] },
+    { question: 'Which toppings would you like?', header: 'Toppings', multiSelect: true, options: [{ label: 'Cheese' }, { label: 'Olives' }, { label: 'Basil' }] },
+  ];
+  const PET = [{ question: 'Which pet do you prefer?', header: 'Pet', multiSelect: false, options: [{ label: 'Cat' }, { label: 'Dog' }] }];
+  const answered = (answers: Record<string, string>) =>
+    JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'A', content: 'User has answered your questions.' }] }, toolUseResult: { answers } });
+
+  it("answers 2.1.340's questions through the hook: every question's picks, a multi-select's joined, no key pressed", async () => {
+    const sheet = await askKey('ask340-two-start', SIZE);
+    expect(sheet).toMatchObject({ kind: 'question', tool: 'A', noChat: true });
+    await writeRequest({ toolName: 'AskUserQuestion', detail: 'What size would you like?' });
+    const t = pane();
+    const want = { 'What size would you like?': 'Large', 'Which toppings would you like?': 'Cheese, Basil' };
+    const seen = hook('taken', async () => {
+      screen = EMPTY_SCREEN;
+      await setTranscript(...lines, answered(want));
+    });
+    const req: AnswerRequest = { kind: 'question', tool: 'A', answers: [{ choices: [1] }, { choices: [2, 0] }], sheet: sheet!.key };
+    expect(await answerSession(waiting(), req, 'devdesk', hookDeps(t), { ...fast, resultWaitMs: 500 })).toEqual({ status: 200, body: { ok: true } });
+    expect(await seen).toMatchObject({ via: 'hook', decision: { behavior: 'allow', kind: 'question.choice', answers: want } });
+    expect(sendKeys(t)).toEqual([]);
+    expect(log).toEqual(['answer s1 via hook']);
+  });
+
+  it("answers a 2.1.340 question with your own text through the hook, also while the cursor is on Type something else", async () => {
+    const sheet = await askKey('ask340-one-text-cursor', PET);
+    expect(sheet).toMatchObject({ kind: 'question', tool: 'A' });
+    await writeRequest({ toolName: 'AskUserQuestion', detail: 'Which pet do you prefer?' });
+    const t = pane();
+    const seen = hook('taken', async () => {
+      screen = EMPTY_SCREEN;
+      await setTranscript(...lines, answered({ 'Which pet do you prefer?': 'a parrot' }));
+    });
+    const req: AnswerRequest = { kind: 'question', tool: 'A', answers: [{ choices: [], text: 'a parrot' }], sheet: sheet!.key };
+    expect(await answerSession(waiting(), req, 'devdesk', hookDeps(t), { ...fast, resultWaitMs: 500 })).toEqual({ status: 200, body: { ok: true } });
+    expect(await seen).toMatchObject({ decision: { behavior: 'allow', kind: 'question.text', answers: { 'Which pet do you prefer?': 'a parrot' } } });
+    expect(sendKeys(t)).toEqual([]);
+  });
+
+  it('answers a 2.1.340 question by keys when the hook does not take it', async () => {
+    const sheet = await askKey('ask340-one-start', PET);
+    await writeRequest({ toolName: 'AskUserQuestion', detail: 'Which pet do you prefer?' });
+    const t = pane();
+    const req: AnswerRequest = { kind: 'question', tool: 'A', answers: [{ choices: [1] }], sheet: sheet!.key };
+    expect(await answerSession(waiting(), req, 'devdesk', hookDeps(t), fast)).toEqual({ status: 200, body: { ok: true } });
+    expect(readFileSync(join(answers, 's1', `${NONCE}.settle`), 'utf8')).toBe('withdrawn');
+    expect(sendKeys(t)).toEqual([['send-keys', '-t', '%3', '2']]);
+    expect(log).toEqual(['answer s1 via hook->keys']);
+  });
+
+  it('presses keys, with a request waiting, for an answer the hook cannot give, and always with answer hooks off', async () => {
+    const key = await bashKey();
+    await writeRequest();
+    // "Yes, and always allow access to …": no rule the hook received shows in it.
+    const always = { kind: 'dialog' as const, choice: 1, label: parseDialog(BASH)!.options[1].label, sheet: key, confirmed: true as const };
+    const t = pane();
+    expect(await answerSession(waiting(), always, 'devdesk', hookDeps(t), fast)).toEqual({ status: 200, body: { ok: true } });
+    expect(sendKeys(t)).toEqual([['send-keys', '-t', '%3', '2']]);
+    expect(await readClaim(answers, 's1', 't-A')).toMatchObject({ via: 'keys' });
+    expect(log).toEqual(['answer s1 via keys']);
+    screen = BASH;
+    const off = pane();
+    expect(await answerSession(waiting(), { kind: 'dialog', choice: 0, label: 'Yes', sheet: key }, 'devdesk', hookDeps(off, { hookAnswers: false }), fast)).toEqual({
+      status: 200,
+      body: { ok: true },
+    });
+    expect(sendKeys(off)).toEqual([['send-keys', '-t', '%3', '1']]);
+    expect(await readdir(join(answers, 's1'))).not.toContain(`${NONCE}.settle`);
+  });
+
+  it("presses keys when the record's newest wait is another prompt's: a request left from one answered in the terminal is not taken", async () => {
+    const key = await bashKey();
+    // The hook of a prompt answered in the terminal still waits while its command runs; a subagent asks the same.
+    await writeRequest({ toolUseId: null });
+    const t = pane();
+    const r = await answerSession(waiting({ waitToolName: 'Bash', waitAgentId: 'agent1' }), { kind: 'dialog', choice: 0, label: 'Yes', sheet: key }, 'devdesk', hookDeps(t), fast);
+    expect(r).toEqual({ status: 200, body: { ok: true } });
+    expect(sendKeys(t)).toEqual([['send-keys', '-t', '%3', '1']]);
+    expect(await readClaim(answers, 's1', 't-A')).toMatchObject({ via: 'keys' });
+    expect(await readdir(join(answers, 's1'))).not.toContain(`${NONCE}.settle`);
+    expect(log).toEqual(['answer s1 via keys']);
+    // The same request with the record's newest wait its own goes through the hook.
+    screen = BASH;
+    const seen = hook('taken', () => {
+      screen = EMPTY_SCREEN;
+    });
+    await rm(join(answers, 's1', 't-A.claim.json'), { force: true });
+    expect(await answerSession(waiting({ waitToolName: 'Bash' }), { kind: 'dialog', choice: 0, label: 'Yes', sheet: key }, 'devdesk', hookDeps(pane()), fast)).toEqual({ status: 200, body: { ok: true } });
+    expect(await seen).toMatchObject({ via: 'hook', nonce: NONCE });
+  });
+});
+
+describe('answeredElsewhere', () => {
+  const call = JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'A', name: 'Bash', input: { command: 'ls' } }] } });
+  const result = JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'A', content: 'ok' }] } });
+  const req: AnswerRequest = { kind: 'dialog', choice: 0, label: 'Yes', sheet: 'd:A:1:A:' };
+  it('reads the terminal from the transcript, without an answers folder too', async () => {
+    expect(await answeredElsewhere(card(), req, undefined, [call, result], undefined, 7)).toEqual({ by: 'terminal', at: 7 });
+    expect(await answeredElsewhere(card(), req, undefined, [call], undefined)).toBeUndefined();
+    // The same call is still asked about.
+    expect(await answeredElsewhere(card(), req, { kind: 'dialog', key: 'd:A:2:A:', title: 'x', body: [], options: [] }, [result], undefined)).toBeUndefined();
+    expect(await answeredElsewhere(card(), req, undefined, [], undefined)).toBeUndefined();
   });
 });
 
@@ -533,6 +955,31 @@ describe('sessionDetail', () => {
       status: 200,
       body: { prompt: { dialog: true }, sheet: { kind: 'dialog', title: 'Bash command', prompt: 'Do you want to run this command?', options: [{ label: 'Yes' }, { label: 'No' }], call: { name: 'Bash', arg: 'rm -rf build' } } },
     });
+  });
+
+  it("takes the dialog's call from the hook record, and the mode from the hooks while the dialog covers the status line", async () => {
+    const transcript = join(tmp, 's1.jsonl');
+    const call = (id: string, command: string) => ({ type: 'tool_use', id, name: 'Bash', input: { command } });
+    await writeFile(transcript, JSON.stringify({ type: 'assistant', message: { content: [call('t1', 'rm -rf build'), call('t2', 'ls')] } }));
+    const screen = DIALOG_SCREEN.replace(' Do you want', ' Bash command\n rm -rf build\n Do you want');
+    const hooked = card({ transcriptPath: transcript, state: 'waiting', waitToolUseId: 't1', permissionMode: 'acceptEdits' });
+    const r = await sessionDetail(hooked, o, deps(fakeTmux({ capture: screen })));
+    expect(r).toMatchObject({
+      status: 200,
+      body: {
+        prompt: { dialog: true },
+        sheet: { kind: 'dialog', call: { arg: 'rm -rf build' }, options: [{ label: 'Yes', kind: 'allow_once', optionId: 'o0' }, { label: 'No', kind: 'reject_once', optionId: 'o1' }] },
+        mode: 'acceptEdits',
+        modeFrom: 'hook',
+      },
+    });
+    // With the status line showing, the screen's mode wins (Shift+Tab fires no hook).
+    const shown = await sessionDetail(hooked, o, deps(fakeTmux({ capture: EMPTY_SCREEN })));
+    expect(shown).toMatchObject({ status: 200, body: { mode: 'auto', modeFrom: 'screen' } });
+    // Neither says: no mode.
+    const none = await sessionDetail(card({ transcriptPath: transcript }), o, deps(fakeTmux({ capture: screen })));
+    expect(none.status === 200 && [none.body.mode, none.body.modeFrom]).toEqual([undefined, undefined]);
+    expect(none.status === 200 && none.body.sheet?.kind === 'dialog' && none.body.sheet.call).toMatchObject({ arg: 'rm -rf build' });
   });
 
   it('reads no dialog off a session starting up but a known one (its trust dialog), and says it starts', async () => {

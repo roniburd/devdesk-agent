@@ -10,7 +10,7 @@ import type { HookRecord } from '../../src/core/sessions';
 import { type DaemonConfig, defaultDaemonConfig, resolveWebSettings } from '../../src/core/web/config';
 import { EXIT_BAD_CONFIG, EXIT_PORT_IN_USE, parseWebState, type WebState } from '../../src/core/web/webState';
 import { runTunnel } from '../../src/web/tunnel';
-import { EMPTY_SCREEN, paneLine } from './fakes';
+import { EMPTY_SCREEN, paneLine, WORKING_SCREEN } from './fakes';
 
 /**
  * The web access daemon as it ships: dist/web.js built into a temporary folder, run with plain Node against a fake tmux
@@ -161,6 +161,44 @@ const tmuxCalls = async () =>
     .split('\n')
     .filter(Boolean)
     .map((l) => (JSON.parse(l) as string[]).join(' '));
+
+interface SseEvent {
+  event?: string;
+  id?: string;
+  data?: string;
+}
+
+/** An event stream from the daemon, read as it comes: its status, its events (pings left out), and whether it ended. */
+function openSse(port: number, path: string, headers: Record<string, string>) {
+  const s = { status: 0, events: [] as SseEvent[], ended: false, close: () => undefined as void };
+  let buf = '';
+  const req = request({ host: '127.0.0.1', port, path, headers }, (res) => {
+    s.status = res.statusCode ?? 0;
+    res.setEncoding('utf8');
+    res.on('data', (c: string) => {
+      buf += c;
+      for (let i = buf.indexOf('\n\n'); i >= 0; i = buf.indexOf('\n\n')) {
+        const block = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        if (block.startsWith(':')) continue;
+        const e: SseEvent = {};
+        for (const line of block.split('\n')) {
+          const at = line.indexOf(': ');
+          const k = line.slice(0, at);
+          if (k === 'event' || k === 'id' || k === 'data') e[k] = line.slice(at + 2);
+        }
+        s.events.push(e);
+      }
+    });
+    res.on('end', () => (s.ended = true));
+  });
+  req.on('error', () => (s.ended = true));
+  req.end();
+  s.close = () => void req.destroy();
+  return s;
+}
+
+const quiet = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 beforeAll(async () => {
   tmp = await mkdtemp(join(tmpdir(), 'web-daemon-'));
@@ -446,8 +484,8 @@ describe('web access daemon (header auth, tunnel)', () => {
       req.on('error', reject);
       req.end();
     });
-    expect(text).toMatch(/^event: cards\ndata: /);
-    expect(JSON.parse(text.split('\n')[1].slice('data: '.length)).cards[0].id).toBe('sess-1');
+    expect(text).toMatch(/^id: [a-z0-9]+\.\d+\nevent: cards\ndata: /);
+    expect(JSON.parse(text.split('\n')[2].slice('data: '.length)).cards[0].id).toBe('sess-1');
   });
 
   it('sends the security headers with the page and its assets', async () => {
@@ -498,6 +536,117 @@ describe('web access daemon (header auth, tunnel)', () => {
     expect(await exited(d.child)).toBe(0);
     expect(await readState(d.stateDir)).toBeUndefined();
     await until('the tunnel gone', () => (alive(tunnelPid) ? undefined : true));
+  });
+});
+
+describe('web access daemon (event ids, the detail stream, sends)', () => {
+  let d: Daemon;
+  const others = Array.from({ length: 12 }, (_, i) => `u${String(i + 1).padStart(2, '0')}`);
+  // A poll that never comes in a test: every event after the first one is a kick's.
+  beforeAll(async () => {
+    d = await startDaemon({ pollMs: 60_000, allowedUsers: ['roni', ...others] });
+  }, 30_000);
+  afterAll(() => {
+    if (d?.child.exitCode === null) d.child.kill('SIGKILL');
+  });
+
+  it('records hookAnswers in web.json', () => {
+    expect(d.state.hookAnswers).toBe(true);
+  });
+
+  it('names each cards event; a stream naming the current one gets nothing at connect, a stale one or another boot the list', async () => {
+    const a = openSse(d.port, '/api/events', as('roni'));
+    const first = await until('the first cards event', () => a.events[0]);
+    expect(first.event).toBe('cards');
+    expect(first.id).toMatch(/^[a-z0-9]{1,16}\.\d{1,12}$/);
+    const [boot, n] = first.id!.split('.');
+    const current = openSse(d.port, '/api/events', { ...as('roni'), 'last-event-id': first.id! });
+    const byQuery = openSse(d.port, `/api/events?last=${first.id}`, as('roni'));
+    const stale = openSse(d.port, '/api/events', { ...as('roni'), 'last-event-id': `${boot}.${Number(n) + 7}` });
+    const otherBoot = openSse(d.port, '/api/events', { ...as('roni'), 'last-event-id': `zz${boot}.${n}`.slice(0, 16) });
+    try {
+      await until('the stale streams', () => (stale.events.length && otherBoot.events.length ? true : undefined));
+      expect(JSON.parse(stale.events[0].data!).cards[0].id).toBe('sess-1');
+      expect(otherBoot.events[0].event).toBe('cards');
+      await quiet(500);
+      expect([current.status, byQuery.status]).toEqual([200, 200]);
+      expect(current.events).toEqual([]);
+      expect(byQuery.events).toEqual([]);
+    } finally {
+      for (const x of [a, current, byQuery, stale, otherBoot]) x.close();
+    }
+  });
+
+  it('guards the detail stream as the other streams: auth, the cross-site check, and a session the user can see', async () => {
+    expect((await call(d.port, { path: '/api/sessions/sess-1/events' })).status).toBe(403);
+    expect((await call(d.port, { path: '/api/sessions/sess-1/events', headers: as('mallory') })).status).toBe(403);
+    expect((await call(d.port, { path: '/api/sessions/sess-1/events', headers: { ...as('roni'), 'sec-fetch-site': 'cross-site' } })).status).toBe(403);
+    expect((await call(d.port, { path: '/api/sessions/sess-1/events', headers: { ...as('roni'), origin: 'http://evil.example' } })).status).toBe(403);
+    expect((await call(d.port, { path: '/api/sessions/sess-1/events', headers: { ...as('roni'), host: 'evil.example' } })).status).toBe(403);
+    expect((await call(d.port, { path: '/api/sessions/nope/events', headers: as('roni') })).status).toBe(404);
+    expect((await call(d.port, { method: 'POST', path: '/api/sessions/sess-1/events', headers: as('roni') })).status).toBe(405);
+  });
+
+  it('pushes the detail, sends nothing new while it is the same, and reads it again at once after an action', async () => {
+    const a = openSse(d.port, '/api/sessions/sess-1/events', as('roni'));
+    let b: ReturnType<typeof openSse> | undefined;
+    try {
+      const first = await until('the first detail event', () => a.events[0]);
+      expect(first.event).toBe('detail');
+      expect(first.id).toMatch(/^[a-z0-9]{1,16}\.\d{1,12}\.\d{1,12}$/);
+      const detail = JSON.parse(first.data!);
+      expect(detail).toMatchObject({ card: { id: 'sess-1' }, ended: false, prompt: { working: false } });
+      expect(Array.isArray(detail.pendingSends)).toBe(true);
+      // A second page with that detail gets nothing; a key that changes nothing sends nothing new.
+      b = openSse(d.port, '/api/sessions/sess-1/events', { ...as('roni'), 'last-event-id': first.id! });
+      expect((await post(d.port, '/api/sessions/sess-1/key', { key: 'Escape' })).status).toBe(200);
+      await quiet(500);
+      expect(a.events).toHaveLength(1);
+      expect(b.events).toEqual([]);
+      // Claude starts working: the next action's kick sends it, long before the minute-long poll.
+      await writeFile(tmuxState, JSON.stringify({ ...JSON.parse(await readFile(tmuxState, 'utf8')), capture: WORKING_SCREEN }));
+      expect((await post(d.port, '/api/sessions/sess-1/key', { key: 'Escape' })).status).toBe(200);
+      const next = await until('the kicked detail', () => a.events[1], 5000);
+      expect(JSON.parse(next.data!).prompt.working).toBe(true);
+      expect(next.id).not.toBe(first.id);
+      await until('the second page too', () => b!.events[0], 5000);
+    } finally {
+      await writeFile(tmuxState, JSON.stringify({ ...JSON.parse(await readFile(tmuxState, 'utf8')), capture: EMPTY_SCREEN }));
+      a.close();
+      b?.close();
+    }
+  });
+
+  it('types a send retried with the same msgId once, and lists it in pendingSends until the transcript has it', async () => {
+    const pastes = async () => (await tmuxCalls()).filter((c) => c.startsWith('paste-buffer')).length;
+    const before = await pastes();
+    const body = { text: 'only once please', clientId: 'tab-aaaaaaaa', msgId: 'msg-00000001' };
+    const [one, two] = [await post(d.port, '/api/sessions/sess-1/send', body), await post(d.port, '/api/sessions/sess-1/send', body)];
+    expect([one.status, two.status]).toEqual([200, 200]);
+    expect(two.body).toBe(one.body);
+    expect(await pastes()).toBe(before + 1);
+    const detail = JSON.parse((await call(d.port, { path: '/api/sessions/sess-1', headers: as('roni') })).body);
+    expect(detail.pendingSends).toEqual([expect.objectContaining({ msgId: 'msg-00000001', clientId: 'tab-aaaaaaaa', text: 'only once please' })]);
+    // Another user does not see it.
+    const theirs = JSON.parse((await call(d.port, { path: '/api/sessions/sess-1', headers: as('u01') })).body);
+    expect(theirs.pendingSends).toEqual([]);
+  });
+
+  it(`ends a detail stream past ${12} watchers with end busy`, async () => {
+    const users = ['roni', ...others.slice(0, 11)];
+    const open = users.map((u) => openSse(d.port, '/api/sessions/sess-1/events', as(u)));
+    try {
+      for (const [i, x] of open.entries()) await until(`stream ${users[i]}`, () => x.events[0]);
+      const extra = openSse(d.port, '/api/sessions/sess-1/events', as(others[11]));
+      open.push(extra);
+      const end = await until('end busy', () => extra.events[0]);
+      expect(end).toEqual({ event: 'end', data: '{"code":"busy"}' });
+      await until('the busy stream closed', () => (extra.ended ? true : undefined));
+      // The first ones keep theirs.
+      expect(open[0].ended).toBe(false);
+    } finally {
+      for (const x of open) x.close();
+    }
   });
 });
 

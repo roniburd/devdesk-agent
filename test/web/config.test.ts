@@ -28,6 +28,7 @@ describe('resolveWebSettings', () => {
       publicHost: '',
       tunnelCommand: '',
       pollMs: 2000,
+      hookAnswers: true,
       tunnelName: '',
       tunnel: '',
       tunnelUrlHost: '',
@@ -50,6 +51,14 @@ describe('resolveWebSettings', () => {
     expect(port(8080.5)).toBe(DEFAULT_WEB_PORT);
     expect(port('8080')).toBe(DEFAULT_WEB_PORT);
     expect(port(NaN)).toBe(DEFAULT_WEB_PORT);
+  });
+
+  it('answers through the hook unless devdesk.web.hookAnswers is false', () => {
+    const hook = (v: unknown) => resolveWebSettings({ ...empty, hookAnswers: v }, { user: 'u' }).hookAnswers;
+    expect(hook(undefined)).toBe(true);
+    expect(hook(true)).toBe(true);
+    expect(hook(false)).toBe(false);
+    expect(hook('no')).toBe(true);
   });
 
   it('clamps the poll interval', () => {
@@ -138,6 +147,15 @@ describe('parseDaemonConfig', () => {
   it("takes the Claude view's default order when the config has none", () => {
     const parsed = parseDaemonConfig({ ...good(), sort: undefined });
     expect('config' in parsed && parsed.config.sort).toEqual({ mode: 'urgency', recentMs: 15 * 60_000, unreadFirst: true });
+  });
+
+  it('keeps hookAnswers, true when the config has none (written before the setting), and refuses a bad one', () => {
+    const off = parseDaemonConfig({ ...good(), hookAnswers: false });
+    expect('config' in off && off.config.hookAnswers).toBe(false);
+    const { hookAnswers: _, ...older } = good() as Record<string, unknown>;
+    const none = parseDaemonConfig(older);
+    expect('config' in none && none.config.hookAnswers).toBe(true);
+    expect(parseDaemonConfig({ ...good(), hookAnswers: 'yes' })).toEqual({ error: 'bad config: hookAnswers must be a boolean' });
   });
 
   it('keeps projectDays, absent when the config has none, and refuses a bad one', () => {

@@ -22,3 +22,12 @@ describe('web access settings', () => {
     expect(MACHINE.filter((k) => !manual.includes(`| \`${k}\` | *machine*`))).toEqual([]);
   });
 });
+
+describe('devdesk.web.hookAnswers', () => {
+  it('is on by default, window-scoped (it runs nothing and names no path), and in the All settings table', () => {
+    const p = properties['devdesk.web.hookAnswers'] as { scope?: string; default?: unknown; type?: string } | undefined;
+    expect(p).toMatchObject({ type: 'boolean', default: true });
+    expect(p?.scope).toBeUndefined();
+    expect(manual).toContain('| `devdesk.web.hookAnswers` | `true`');
+  });
+});

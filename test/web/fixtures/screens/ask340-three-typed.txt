@@ -1,0 +1,11 @@
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Crust   Sauce   Extras   Submit
+
+  What crust would you like?
+    1. Thin
+       A crisp, light base.
+    2. Thick
+       A soft, hearty base.
+  ❯ 3. stuffed
+
+  ↑/↓ to navigate · Enter to submit · ctrl+g to edit in VS Code · Esc to cancel

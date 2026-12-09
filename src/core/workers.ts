@@ -1,6 +1,8 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { PaneBusy } from './answerFiles';
 import { isFiniteNumber, parseObject } from './json';
+import { DialogOpenedError } from './paneScreen';
 import type { SessionCard } from './sessions';
 import { claudeGone } from './sessionSend';
 import { shellQuote } from './shell';
@@ -239,6 +241,30 @@ const quote = (command: string) => (/[^A-Za-z0-9_./~-]/.test(command) ? `'${comm
 /** The one line typed into an idle coordinator with unread messages. */
 export function nudgeText(count: number, command: string): string {
   return `You have ${count} worker message${count === 1 ? '' : 's'}. Run \`${quote(command)} worker check\`.`;
+}
+
+/** What `typeMail` came to. */
+export type MailTyped = { outcome: 'sent' } | { outcome: 'left'; message: string } | { outcome: 'busy' };
+
+/**
+ * What typing a reply or a nudge into a session (`type`) came to:
+ * - `sent`: typed and sent.
+ * - `left`: a question or dialog opened before Enter (DialogOpenedError), so the text is typed at Claude's prompt but
+ *   not sent. It counts as delivered: the prompt is not empty any more, so the session never counts as idle until the
+ *   user sends or clears that text, and typing it again after would send it twice. Keys to clear it would go to the
+ *   dialog instead.
+ * - `busy`: web access held the pane (PaneBusy) and nothing was typed: try again on a later look.
+ * Any other error is thrown.
+ */
+export async function typeMail(type: () => Promise<void>): Promise<MailTyped> {
+  try {
+    await type();
+    return { outcome: 'sent' };
+  } catch (err) {
+    if (err instanceof DialogOpenedError) return { outcome: 'left', message: err.message };
+    if (err instanceof PaneBusy) return { outcome: 'busy' };
+    throw err;
+  }
 }
 
 /** The replies not yet typed into their worker. */

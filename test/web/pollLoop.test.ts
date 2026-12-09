@@ -89,4 +89,38 @@ describe('pollLoop', () => {
     expect(tick).toHaveBeenCalledTimes(3);
     loop.stop();
   });
+  it('now() ticks at once, then keeps its pace from that tick', async () => {
+    const tick = vi.fn(async () => undefined);
+    const loop = pollLoop(tick, 100);
+    loop.start();
+    await vi.advanceTimersByTimeAsync(50);
+    loop.now();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(tick).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(99);
+    expect(tick).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(tick).toHaveBeenCalledTimes(2);
+    loop.stop();
+  });
+
+  it('now() during a tick runs one more right after it, and does nothing while stopped', async () => {
+    const t = slowTick();
+    const loop = pollLoop(t.tick, 100);
+    loop.now();
+    expect(t.calls).toBe(0);
+    loop.start();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(t.calls).toBe(1);
+    loop.now();
+    loop.now();
+    await t.release();
+    expect(t.calls).toBe(2);
+    await t.release();
+    expect(t.calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(t.calls).toBe(3);
+    loop.stop();
+    await t.release();
+  });
 });
