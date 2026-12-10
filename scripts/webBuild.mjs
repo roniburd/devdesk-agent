@@ -1,9 +1,12 @@
 import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { build } from 'esbuild';
 
+const require = createRequire(import.meta.url);
+
 // How the web access daemon is bundled: the mobile page (src/web/page/: app.ts bundled for the browser, index.html,
-// app.css) inlined as strings into one Node script, dist/web.js (src/web/main.ts), which serves them from memory and
+// app.css, with xterm.js's stylesheet after it for the Screen tab's terminal) inlined as strings into one Node script, dist/web.js (src/web/main.ts), which serves them from memory and
 // never reads files at runtime. There is no `external`: a `vscode` import anywhere in the daemon fails the build.
 // scripts/build.mjs writes it into dist/; the daemon test builds it into a temporary folder.
 
@@ -21,8 +24,12 @@ export async function webPage(root) {
     write: false,
     logLevel: 'error',
   });
-  const [html, css] = await Promise.all([readFile(join(page, 'index.html'), 'utf8'), readFile(join(page, 'app.css'), 'utf8')]);
-  return { html, js: js.outputFiles[0].text, css };
+  const [html, css, xtermCss] = await Promise.all([
+    readFile(join(page, 'index.html'), 'utf8'),
+    readFile(join(page, 'app.css'), 'utf8'),
+    readFile(require.resolve('@xterm/xterm/css/xterm.css'), 'utf8'),
+  ]);
+  return { html, js: js.outputFiles[0].text, css: `${xtermCss}\n${css}` };
 }
 
 /** Builds `<outdir>/web.js` (and its source map), the extension's folder being `root`. */

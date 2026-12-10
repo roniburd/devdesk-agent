@@ -287,7 +287,7 @@ describe('web access daemon (header auth, tunnel)', () => {
     expect((await call(d.port, { path: `/api/sessions/${encodeURIComponent('tmux:devdesk:%9')}`, headers: as('roni') })).status).toBe(404);
   });
 
-  it('has no settings, terminal script or terminal routes any more, and guards the screen stream', async () => {
+  it('has no settings, terminal script or old terminal routes, and guards the screen stream, its input and its size', async () => {
     for (const path of ['/api/settings', '/term.js', '/term.css', '/api/sessions/sess-1/term']) expect((await call(d.port, { path, headers: as('roni') })).status, path).toBe(404);
     expect((await post(d.port, '/api/sessions/sess-1/term/input', { term: 'abcdefgh1234', data: 'x' })).status).toBe(404);
     expect((await post(d.port, '/api/sessions/sess-1/term/resize', { term: 'abcdefgh1234', cols: 40, rows: 20 })).status).toBe(404);
@@ -300,6 +300,18 @@ describe('web access daemon (header auth, tunnel)', () => {
     for (const path of ['/api/sessions/sess-1/screen', '/api/events']) {
       expect((await call(d.port, { path, headers: { ...as('roni'), origin: 'http://evil.example' } })).status, path).toBe(403);
     }
+    // Its input and size: only from the page, for an allowed user, with a JSON body naming an open stream.
+    const input = { stream: 'abcdefgh1234', seq: 1, ops: [{ text: 'x' }] };
+    for (const path of ['/api/sessions/sess-1/screen/input', '/api/sessions/sess-1/screen/size']) {
+      const body = path.endsWith('input') ? input : { stream: 'abcdefgh1234', cols: 40, rows: 20 };
+      expect((await post(d.port, path, body, { origin: 'http://evil.example' })).status, path).toBe(403);
+      expect((await post(d.port, path, body, { 'content-type': 'text/plain' })).status, path).toBe(415);
+      expect((await call(d.port, { method: 'POST', path, headers: { 'content-type': 'application/json', origin: `http://127.0.0.1:${d.port}` }, body: JSON.stringify(body) })).status, path).toBe(403);
+      expect((await post(d.port, path, { stream: 'abcdefgh1234' })).status, path).toBe(400);
+      expect((await post(d.port, path, body)).status, path).toBe(404);
+      expect((await post(d.port, path.replace('sess-1', 'nope'), body)).status, path).toBe(404);
+    }
+    expect((await post(d.port, '/api/sessions/sess-1/screen/input', { ...input, ops: [{ key: 'C-z' }] })).status).toBe(400);
     expect(await tmuxCalls()).not.toContainEqual(expect.stringMatching(/-H|refresh-client|resize/));
   });
 

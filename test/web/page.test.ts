@@ -5,8 +5,7 @@ import { join } from 'node:path';
 import { buildSync } from 'esbuild';
 import { JSDOM } from 'jsdom';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { AnswerSheet, CardsResponse, ComposerResponse, FoldersResponse, ProjectsResponse, ScreenFrame, SessionDetail, Turn, WebCard } from '../../src/core/web/types';
-import { cssColor, fitFontPx, fitLine, widestLine } from '../../src/web/page/screen';
+import type { AnswerSheet, CardsResponse, ComposerResponse, FoldersResponse, ProjectsResponse, SessionDetail, Turn, WebCard } from '../../src/core/web/types';
 
 const PAGE = join(__dirname, '..', '..', 'src', 'web', 'page');
 let bundle: string | undefined;
@@ -106,6 +105,16 @@ function holdTimers(win: Window & typeof globalThis) {
   };
 }
 
+interface FakeTerm {
+  cols: number;
+  rows: number;
+  written: string;
+  resets: number;
+  el: HTMLElement | undefined;
+  disposed: boolean;
+  options: Record<string, unknown>;
+}
+
 /** The page at `hash`, with `handler` answering its requests (404 for the rest). */
 async function page(
   handler: Handler,
@@ -138,6 +147,50 @@ async function page(
     }
   }
   win.EventSource = FakeEventSource as unknown as typeof EventSource;
+  // xterm.js needs a real layout to measure its cells, which jsdom lacks: a fake that records what it is given.
+  const terms: FakeTerm[] = [];
+  const fit = { cols: 50, rows: 30 };
+  class FakeTerminal {
+    cols = 80;
+    rows = 24;
+    written = '';
+    resets = 0;
+    el: HTMLElement | undefined;
+    disposed = false;
+    options: Record<string, unknown>;
+    constructor(o: Record<string, unknown>) {
+      this.options = { ...o };
+      terms.push(this);
+    }
+    loadAddon(a: { term?: FakeTerminal }) {
+      a.term = this;
+    }
+    open(el: HTMLElement) {
+      this.el = el;
+    }
+    write(b: Uint8Array) {
+      this.written += new TextDecoder().decode(b);
+    }
+    resize(c: number, r: number) {
+      this.cols = c;
+      this.rows = r;
+    }
+    reset() {
+      this.resets++;
+      this.written = '';
+    }
+    scrollToBottom() {}
+    dispose() {
+      this.disposed = true;
+    }
+  }
+  class FakeFitAddon {
+    term?: FakeTerminal;
+    proposeDimensions() {
+      return { ...fit };
+    }
+  }
+  (win as unknown as { DevdeskXterm: unknown }).DevdeskXterm = { Terminal: FakeTerminal, FitAddon: FakeFitAddon };
   win.fetch = (async (url: string, init: RequestInit = {}) => {
     const method = init.method ?? 'GET';
     const sent = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
@@ -154,6 +207,8 @@ async function page(
     });
   }) as typeof fetch;
   win.HTMLElement.prototype.scrollIntoView = () => {};
+  // xterm.js looks for a 2D canvas as it loads: jsdom has none (the fake terminal above draws nothing).
+  win.HTMLCanvasElement.prototype.getContext = (() => null) as typeof win.HTMLCanvasElement.prototype.getContext;
   win.scrollTo = () => {};
   for (const [k, v] of Object.entries(o.storage ?? {})) win.localStorage.setItem(k, v);
   const timers = o.holdTimers ? holdTimers(win) : undefined;
@@ -163,7 +218,7 @@ async function page(
   const $ = (sel: string) => doc.querySelector(sel) as HTMLElement | null;
   const $$ = (sel: string) => [...doc.querySelectorAll(sel)] as HTMLElement[];
   const visible = (el: HTMLElement | null) => !!el && !el.closest('[hidden]');
-  return { win, doc, calls, streams, timers, $, $$, visible, settle: () => settle(win) };
+  return { win, doc, calls, streams, timers, terms, fit, $, $$, visible, settle: () => settle(win) };
 }
 
 const cardsAnswer = (cards: WebCard[]): CardsResponse => ({ cards, at: 1 });
@@ -264,16 +319,18 @@ describe('session', () => {
     const c = card({ state: 'waiting' });
     const p = await page(answering(detail(c, { prompt: { empty: false, dialog: true, working: false, inMode: false, exited: false } })), '#/s/s1');
     expect(p.visible(p.$('textarea.reply-text'))).toBe(false);
-    expect(p.visible(p.$('.keys'))).toBe(true);
-    expect(p.$$('.keys button[data-key]').map((b) => b.dataset.key)).toEqual(['1', '2', '3', 'Left', 'Up', 'Down', 'Right', 'Escape', 'Enter']);
-    expect(p.visible(p.$('.keys .show-screen'))).toBe(true);
+    // The Screen tab: its terminal box, with the dialog's digits and the keys.
     expect(p.visible(p.$('.sheet'))).toBe(false);
     expect(p.visible(p.$('.panel.screen'))).toBe(true);
     expect(p.visible(p.$('.panel.transcript'))).toBe(false);
-    const styled = p.$('.panel.screen .row:nth-child(2) span')!;
-    expect(styled.textContent).toBe('Do you want to proceed?');
-    expect(styled.style.color).toBe('var(--ansi-3)');
-    expect(styled.style.fontWeight).toBe('700');
+    expect(p.visible(p.$('.keys'))).toBe(false);
+    expect(p.visible(p.$('.term-input'))).toBe(true);
+    expect(p.$$('.term-keys button[data-key]').map((b) => b.dataset.key)).toEqual(['1', '2', '3', 'Escape', 'Tab', 'BTab', 'Up', 'Down', 'Left', 'Right', 'C-c', 'Enter']);
+    // The Transcript tab keeps the dialog keys.
+    p.$$('.tabs .tab')[0].click();
+    expect(p.visible(p.$('.keys'))).toBe(true);
+    expect(p.$$('.keys button[data-key]').map((b) => b.dataset.key)).toEqual(['1', '2', '3', 'Left', 'Up', 'Down', 'Right', 'Escape', 'Enter']);
+    expect(p.visible(p.$('.term-input'))).toBe(false);
   });
 
   it('keeps the reply box, and says why, when text is typed at the prompt (not a dialog) on two polls in a row', async () => {
@@ -916,24 +973,40 @@ describe('list beside a session', () => {
   });
 });
 
-describe('the live Screen tab and the Keys tray', () => {
-  const text = (rows: HTMLElement[]) => rows.map((r) => r.textContent);
-  const frame = (lines: string[], over: Partial<ScreenFrame> = {}): ScreenFrame => ({ cols: 120, rows: 40, drop: 0, keep: 0, lines: lines.map((t) => [{ text: t }]), ...over });
+describe('the Screen tab: a real terminal, and its box', () => {
+  const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64');
   const sessionPage = async (over: Partial<SessionDetail> = {}, post: (url: string, body: unknown) => Answer | undefined = () => ({ status: 200, body: { ok: true } }), o: Parameters<typeof page>[2] = {}) => {
     const d = detail(card(), over);
     const p = await page((m, url, body) => (m === 'POST' ? post(url, body) : m === 'GET' && url === 'api/sessions/s1' ? { status: 200, body: d } : undefined), '#/s/s1', o);
-    const screens = () => p.streams.filter((x) => x.url === 'api/sessions/s1/screen');
-    const rows = () => p.$$('.panel.screen .term .row');
+    const screens = () => p.streams.filter((x) => x.url.startsWith('api/sessions/s1/screen?'));
     const tab = (name: 'Transcript' | 'Screen') => p.$$('.tabs .tab').find((t) => t.textContent === name)!.click();
-    return { ...p, screens, rows, tab, posts: () => p.calls.filter((c) => c.method === 'POST') };
+    const inputs = () => p.calls.filter((c) => c.method === 'POST' && c.url === 'api/sessions/s1/screen/input').map((c) => c.body as { stream: string; seq: number; ops: unknown[] });
+    /** The Screen tab, connected: its stream said hello and sent the pane's picture. */
+    const live = async () => {
+      tab('Screen');
+      const es = screens().at(-1)!;
+      es.emit('size', { cols: 50, rows: 30 });
+      es.emit('data', { data: b64('❯ hi') });
+      es.emit('hello', { stream: 'stream-0001' });
+      await p.settle();
+      return es;
+    };
+    const box = () => p.$('.term-input textarea') as HTMLTextAreaElement;
+    const type = (value: string) => {
+      box().value = value;
+      box().dispatchEvent(new p.win.Event('input', { bubbles: true }));
+    };
+    const batch = async () => {
+      await new Promise((r) => setTimeout(r, 60));
+      await p.settle();
+    };
+    return { ...p, screens, tab, inputs, live, box, type, batch };
   };
 
-  it('has a Transcript and a Screen tab, and no Terminal tab, settings or gear', async () => {
+  it('has a Transcript and a Screen tab, and no settings or gear', async () => {
     const p = await sessionPage({}, undefined, { storage: { 'devdesk.web.sessionView': 'terminal-experimental' } });
     expect(p.$$('.tabs .tab').map((t) => t.textContent)).toEqual(['Transcript', 'Screen']);
     expect(p.$('.gear')).toBeNull();
-    expect(p.$('.term-keys, .term-panel, .xterm-host')).toBeNull();
-    expect(p.$('script[src="term.js"]')).toBeNull();
     expect(p.calls.some((c) => c.url === 'api/settings')).toBe(false);
     // What an earlier version kept in this browser goes.
     expect(p.win.localStorage.getItem('devdesk.web.sessionView')).toBeNull();
@@ -943,94 +1016,205 @@ describe('the live Screen tab and the Keys tray', () => {
     expect(p.$('.view-list')).not.toBeNull();
   });
 
-  it('streams the screen only while its tab shows, live dot on, rows changed in place, and goes back to the poll after', async () => {
+  it('opens the stream at the size that fits, while its tab shows: the pane size, its bytes and the live dot', async () => {
     const p = await sessionPage();
     expect(p.screens()).toHaveLength(0);
+    p.fit.cols = 48;
+    p.fit.rows = 33;
     p.tab('Screen');
-    expect(p.screens()).toHaveLength(1);
-    // Until the first frame: the detail poll's screen.
-    expect(text(p.rows())).toEqual(['>', 'Do you want to proceed?']);
+    // One column less than the fit addon proposes, which leaves room for xterm's scrollbar.
+    expect(p.screens().map((s) => s.url)).toEqual(['api/sessions/s1/screen?cols=47&rows=33']);
     const es = p.screens()[0];
-    es.emit('screen', frame(['history 1', 'history 2', '❯ hi']));
-    expect(text(p.rows())).toEqual(['history 1', 'history 2', '❯ hi']);
+    const term = p.terms[0];
+    expect(term.el).toBe(p.$('.panel.screen .xterm-host'));
+    expect(term.options.disableStdin).toBe(true);
+    es.emit('size', { cols: 47, rows: 33 });
+    expect([term.cols, term.rows]).toEqual([47, 33]);
+    es.emit('data', { data: b64('\x1b[H\x1b[2J❯ hello') });
+    expect(term.written).toBe('\x1b[H\x1b[2J❯ hello');
+    expect(term.resets).toBe(1);
+    es.emit('data', { data: b64(' there') });
+    expect(term.written).toBe('\x1b[H\x1b[2J❯ hello there');
+    expect(p.visible(p.$('.tab .live-dot'))).toBe(false);
+    es.emit('hello', { stream: 'stream-0001' });
     expect(p.visible(p.$('.tab .live-dot'))).toBe(true);
     expect(p.$$('.tabs .tab')[1].getAttribute('aria-label')).toBe('Screen, live');
-    const kept = p.rows()[1];
-    // Scrolled by one line, with a new last line: the rows that stay keep their elements.
-    es.emit('screen', frame(['❯ hi again'], { drop: 1, keep: 2 }));
-    expect(text(p.rows())).toEqual(['history 2', '❯ hi', '❯ hi again']);
-    expect(p.rows()[0]).toBe(kept);
     p.tab('Transcript');
     expect(es.readyState).toBe(2);
     expect(p.visible(p.$('.tab .live-dot'))).toBe(false);
-    expect(text(p.rows())).toEqual(['>', 'Do you want to proceed?']);
     p.tab('Screen');
     expect(p.screens()).toHaveLength(2);
+    // One terminal for the session view, a new stream's picture drawn into it from clean.
+    p.screens()[1].emit('data', { data: b64('again') });
+    expect(p.terms).toHaveLength(1);
+    expect(term.written).toBe('again');
   });
 
-  it('falls back to the poll when the stream fails or is refused, and closes while the page is hidden', async () => {
+  it('shows the terminal box on the Screen tab in place of the reply box, and the reply box back on Transcript', async () => {
     const p = await sessionPage();
-    p.tab('Screen');
-    const es = p.screens()[0];
-    es.emit('screen', frame(['live line']));
-    es.readyState = 2;
-    es.emit('error');
-    expect(text(p.rows())).toEqual(['>', 'Do you want to proceed?']);
-    expect(p.visible(p.$('.tab .live-dot'))).toBe(false);
-    // Hidden, then shown: a new stream.
+    expect(p.visible(p.$('textarea.reply-text'))).toBe(true);
+    expect(p.visible(p.$('.term-input'))).toBe(false);
+    await p.live();
+    expect(p.visible(p.$('.term-input'))).toBe(true);
+    expect(p.visible(p.$('textarea.reply-text'))).toBe(false);
+    expect(p.$$('.term-keys button').map((b) => b.textContent)).toEqual(['Esc', 'Tab', '⇧Tab', '↑', '↓', '←', '→', '^C', '⏎']);
     p.tab('Transcript');
-    p.tab('Screen');
-    const second = p.screens()[1];
-    second.emit('end', { code: 'busy', reason: 'Too many screens are open.' });
-    expect(second.readyState).toBe(2);
-    expect(text(p.rows())).toEqual(['>', 'Do you want to proceed?']);
-    p.tab('Transcript');
-    p.tab('Screen');
-    const third = p.screens()[2];
-    third.emit('screen', frame(['live']));
-    Object.defineProperty(p.doc, 'visibilityState', { configurable: true, get: () => 'hidden' });
-    p.doc.dispatchEvent(new p.win.Event('visibilitychange'));
-    expect(third.readyState).toBe(2);
-    Object.defineProperty(p.doc, 'visibilityState', { configurable: true, get: () => 'visible' });
-    p.doc.dispatchEvent(new p.win.Event('visibilitychange'));
-    expect(p.screens()).toHaveLength(4);
+    expect(p.visible(p.$('textarea.reply-text'))).toBe(true);
+    expect(p.visible(p.$('.term-input'))).toBe(false);
   });
 
-  it('opens again at once after its idle time while someone is here', async () => {
+  it('types each change as it is typed, numbered, and only what changed', async () => {
     const p = await sessionPage();
+    await p.live();
+    p.type('/he');
+    await p.batch();
+    expect(p.inputs()).toEqual([{ stream: 'stream-0001', seq: 1, ops: [{ text: '/he' }] }]);
+    p.type('/hel');
+    await p.batch();
+    p.type('/help me');
+    p.type('/help ne');
+    await p.batch();
+    expect(p.inputs().slice(1)).toEqual([
+      { stream: 'stream-0001', seq: 2, ops: [{ text: 'l' }] },
+      // Typed within one batch: one request, the edit in the middle by moving the cursor there and back.
+      { stream: 'stream-0001', seq: 3, ops: [{ text: 'p me' }, { key: 'Left', count: 1 }, { key: 'BSpace', count: 1 }, { text: 'n' }, { key: 'Right', count: 1 }] },
+    ]);
+  });
+
+  it('sends a special key after what is typed, and starts the box again', async () => {
+    const p = await sessionPage();
+    await p.live();
+    p.type('hello');
+    p.box().dispatchEvent(new p.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await p.batch();
+    expect(p.inputs().map((b) => b.ops)).toEqual([[{ text: 'hello' }, { key: 'Enter' }]]);
+    expect(p.box().value).toBe('');
+    (p.$('.term-keys button[data-key="Tab"]') as HTMLButtonElement).click();
+    await p.batch();
+    // Backspace in an empty box deletes what Claude's prompt had.
+    p.box().dispatchEvent(new p.win.KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }));
+    await p.batch();
+    expect(p.inputs().slice(1).map((b) => b.ops)).toEqual([[{ key: 'Tab' }], [{ key: 'BSpace' }]]);
+    for (const b of p.$$('.term-keys button')) {
+      const e = new p.win.Event('pointerdown', { cancelable: true });
+      b.dispatchEvent(e);
+      expect(e.defaultPrevented).toBe(true);
+    }
+  });
+
+  it('asks for a second tap before Ctrl+C', async () => {
+    const p = await sessionPage();
+    await p.live();
+    const ctrlC = p.$('.term-keys button[data-key="C-c"]') as HTMLButtonElement;
+    ctrlC.click();
+    await p.batch();
+    expect(p.inputs()).toEqual([]);
+    expect(ctrlC.classList.contains('armed')).toBe(true);
+    ctrlC.click();
+    await p.batch();
+    expect(p.inputs().map((b) => b.ops)).toEqual([[{ key: 'C-c' }]]);
+    expect(ctrlC.classList.contains('armed')).toBe(false);
+  });
+
+  it('waits for an IME to finish composing', async () => {
+    const p = await sessionPage();
+    await p.live();
+    p.box().dispatchEvent(new p.win.Event('compositionstart'));
+    p.type('にほ');
+    await p.batch();
+    expect(p.inputs()).toEqual([]);
+    p.box().value = '日本';
+    p.box().dispatchEvent(new p.win.Event('compositionend'));
+    await p.batch();
+    expect(p.inputs().map((b) => b.ops)).toEqual([[{ text: '日本' }]]);
+  });
+
+  it('says why when typing was refused, marks the box, and sends the lost text again with the next change', async () => {
+    let refuse = true;
+    const p = await sessionPage({}, (url) =>
+      url.endsWith('/screen/input') && refuse ? { status: 409, body: { error: "Claude isn't running in this pane, so nothing was typed.", code: 'blocked' } } : { status: 200, body: { ok: true } },
+    );
+    await p.live();
+    p.type('abc');
+    await p.batch();
+    expect(p.$('.dock-notice .notice-text')!.textContent).toBe("Claude isn't running in this pane, so nothing was typed.");
+    expect(p.box().classList.contains('unsent')).toBe(true);
+    refuse = false;
+    p.type('abcd');
+    await p.batch();
+    expect(p.inputs().at(-1)!.ops).toEqual([{ text: 'abcd' }]);
+    expect(p.box().classList.contains('unsent')).toBe(false);
+  });
+
+  it('never shows the "already typed" note on the Screen tab', async () => {
+    const p = await sessionPage({ prompt: { empty: false, dialog: false, working: false, inMode: false, exited: false } }, undefined, { holdTimers: true });
     p.tab('Screen');
-    p.screens()[0].emit('screen', frame(['a']));
-    p.screens()[0].emit('end', { code: 'idle', reason: 'Paused after 10 minutes.' });
+    p.timers!.fire();
+    await p.settle();
+    p.timers!.fire();
+    await p.settle();
+    expect(p.$('.dock-notice .notice-text')?.textContent ?? '').not.toMatch(/already typed/);
+  });
+
+  it('resizes the pane when the panel fits another size, and not when it fits the same', async () => {
+    const p = await sessionPage();
+    await p.live();
+    const sizes = () => p.calls.filter((c) => c.url === 'api/sessions/s1/screen/size').map((c) => c.body);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(sizes()).toEqual([]);
+    p.fit.cols = 71;
+    p.fit.rows = 20;
+    // The A+ button changes the font, which changes what fits.
+    (p.$$('.screen-zoom .zoom-btn')[1] as HTMLButtonElement).click();
+    expect(p.terms[0].options.fontSize).toBe(13);
+    expect(p.win.localStorage.getItem('devdesk.web.screenFont')).toBe('13');
+    await new Promise((r) => setTimeout(r, 200));
+    expect(sizes()).toEqual([{ stream: 'stream-0001', cols: 70, rows: 20 }]);
+  });
+
+  it('opens again at once after its idle time while someone is here, and says why when it was refused', async () => {
+    const p = await sessionPage();
+    const es = await p.live();
+    es.emit('end', { code: 'idle', reason: 'Paused after 10 minutes without typing.' });
     expect(p.screens()).toHaveLength(2);
     expect(p.visible(p.$('.screen-paused'))).toBe(false);
+    p.screens()[1].emit('end', { code: 'busy', reason: 'Too many screens are open.' });
+    const note = p.$('.panel.screen .screen-note')!;
+    expect(p.visible(note)).toBe(true);
+    expect(note.textContent).toBe('Too many screens are open: trying again in a moment.');
+    p.tab('Transcript');
+    p.tab('Screen');
+    p.screens()[2].emit('data', { data: b64('live') });
+    expect(p.visible(note)).toBe(false);
   });
 
-  it('fits the font to the pane width (9 px at least) and zooms with A− / A+, kept for this browser', async () => {
-    expect(fitFontPx(390, 120, 0.6)).toBe(9);
-    expect(fitFontPx(390, 47, 0.6)).toBe(13);
-    expect(fitFontPx(800, 100, 0.6)).toBe(13);
-    expect(fitFontPx(600, 100, 0.6)).toBe(10);
-    expect(fitFontPx(390, 120, 0.6, 1.5)).toBe(13.5);
-    expect(widestLine([[{ text: 'ab' }], [{ text: '─'.repeat(80) }]])).toBe(80);
-    const p = await sessionPage({}, undefined, { storage: { 'devdesk.web.screenZoom': '1.25' } });
-    Object.defineProperty(p.$('.panel.screen')!, 'clientWidth', { configurable: true, get: () => 390 });
-    p.tab('Screen');
-    p.screens()[0].emit('screen', frame(['x'], { cols: 120 }));
-    const term = p.$('.panel.screen .term')!;
-    expect(term.style.fontSize).toBe('11.3px');
-    const [out, bigger] = p.$$('.screen-zoom .zoom-btn') as HTMLButtonElement[];
-    expect(p.visible(out)).toBe(true);
-    bigger.click();
-    expect(term.style.fontSize).toBe('13.5px');
-    expect(p.win.localStorage.getItem('devdesk.web.screenZoom')).toBe('1.5');
-    out.click();
-    out.click();
-    expect(term.style.fontSize).toBe('9px');
-    expect(out.disabled).toBe(true);
-    expect(p.win.localStorage.getItem('devdesk.web.screenZoom')).toBeNull();
-    p.tab('Transcript');
-    expect(p.visible(out)).toBe(false);
+  it('closes while the page is hidden, and opens again when it shows', async () => {
+    const p = await sessionPage();
+    const es = await p.live();
+    Object.defineProperty(p.doc, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    p.doc.dispatchEvent(new p.win.Event('visibilitychange'));
+    expect(es.readyState).toBe(2);
+    Object.defineProperty(p.doc, 'visibilityState', { configurable: true, get: () => 'visible' });
+    p.doc.dispatchEvent(new p.win.Event('visibilitychange'));
+    expect(p.screens()).toHaveLength(2);
   });
+
+  it('puts A− and A+ beside the tabs, only while the Screen tab shows', async () => {
+    const p = await sessionPage();
+    expect(p.$('.tab-bar .screen-zoom')).not.toBeNull();
+    expect(p.$('.panels .screen-zoom')).toBeNull();
+    expect(p.visible(p.$('.tab-bar .screen-zoom'))).toBe(false);
+    p.tab('Screen');
+    expect(p.visible(p.$('.tab-bar .screen-zoom'))).toBe(true);
+  });
+});
+
+describe('the Keys tray', () => {
+  const sessionPage = async (over: Partial<SessionDetail> = {}, post: (url: string, body: unknown) => Answer | undefined = () => ({ status: 200, body: { ok: true } }), o: Parameters<typeof page>[2] = {}) => {
+    const d = detail(card(), over);
+    const p = await page((m, url, body) => (m === 'POST' ? post(url, body) : m === 'GET' && url === 'api/sessions/s1' ? { status: 200, body: d } : undefined), '#/s/s1', o);
+    return { ...p, posts: () => p.calls.filter((c) => c.method === 'POST') };
+  };
 
   it('opens the Keys tray next to /, keeps the keyboard, and sends its keys in the order tapped', async () => {
     const p = await sessionPage({}, () => ({ status: 200, body: { ok: true } }), { delay: (m) => (m === 'POST' ? 30 : 0) });
@@ -1087,45 +1271,6 @@ describe('the live Screen tab and the Keys tray', () => {
     expect(posts()).toEqual([{ key: 'BTab', tray: true }, { key: 'BTab', tray: true }]);
     expect(p.$('.dock-notice .notice-text')!.textContent).toBe('Mode: Auto');
     expect(chip.classList.contains('mode-auto')).toBe(true);
-  });
-
-  it('says why the screen is not live when the daemon refuses the stream, until it is live again', async () => {
-    const p = await sessionPage();
-    p.tab('Screen');
-    p.screens()[0].emit('end', { code: 'busy', reason: 'Live view is busy (too many open), updating every few seconds.' });
-    const note = p.$('.panel.screen .screen-note')!;
-    expect(p.visible(note)).toBe(true);
-    expect(note.textContent).toBe('Live view is busy, updating every few seconds.');
-    p.tab('Transcript');
-    p.tab('Screen');
-    p.screens()[1].emit('screen', frame(['live']));
-    expect(p.visible(note)).toBe(false);
-  });
-
-  it('keeps the rows above a reader who scrolled up, so their text stays put, and drops them back at the end', async () => {
-    const p = await sessionPage();
-    p.tab('Screen');
-    const es = p.screens()[0];
-    es.emit('screen', frame(['h1', 'h2', 'h3', 'h4']));
-    const panel = p.$('.panel.screen')!;
-    // Up the screen: not pinned (as a reader's scroll up does).
-    Object.defineProperty(panel, 'scrollHeight', { configurable: true, get: () => 2000 });
-    Object.defineProperty(panel, 'clientHeight', { configurable: true, get: () => 400 });
-    panel.dispatchEvent(new p.win.Event('pointerdown'));
-    panel.scrollTop = 0;
-    panel.dispatchEvent(new p.win.Event('scroll'));
-    panel.scrollTop = -10;
-    panel.dispatchEvent(new p.win.Event('scroll'));
-    p.win.dispatchEvent(new p.win.Event('pointerup'));
-    const top = p.rows()[0];
-    es.emit('screen', frame(['h5'], { drop: 1, keep: 3 }));
-    expect(text(p.rows())).toEqual(['h1', 'h2', 'h3', 'h4', 'h5']);
-    expect(p.rows()[0]).toBe(top);
-    // Back at the end: the capture's rows only.
-    p.tab('Transcript');
-    p.tab('Screen');
-    p.screens()[1].emit('screen', frame(['h2', 'h3', 'h4', 'h5', 'h6']));
-    expect(text(p.rows())).toEqual(['h2', 'h3', 'h4', 'h5', 'h6']);
   });
 
   it('asks for a second tap before Ctrl+C', async () => {
@@ -1827,42 +1972,6 @@ describe('index.html', () => {
   });
 });
 
-describe('cssColor', () => {
-  it('maps the xterm palette', () => {
-    expect(cssColor(1)).toBe('var(--ansi-1)');
-    expect(cssColor(16)).toBe('#000000');
-    expect(cssColor(196)).toBe('#ff0000');
-    expect(cssColor(231)).toBe('#ffffff');
-    expect(cssColor(232)).toBe('#080808');
-    expect(cssColor(255)).toBe('#eeeeee');
-    expect(cssColor('#a1b2c3')).toBe('#a1b2c3');
-    expect(cssColor('red;background:url(x)')).toBeUndefined();
-    expect(cssColor(256)).toBeUndefined();
-    expect(cssColor(undefined)).toBeUndefined();
-  });
-});
-
-describe('fitLine', () => {
-  it("drops the pane's trailing padding, so a wrapped line adds no blank rows", () => {
-    expect(fitLine([{ text: '> hi' }, { text: '      ' }])).toEqual({ spans: [{ text: '> hi' }], rule: false });
-    expect(fitLine([{ text: 'a b   ' }])).toEqual({ spans: [{ text: 'a b' }], rule: false });
-  });
-
-  it('keeps trailing spaces that are drawn (a background or inverse bar)', () => {
-    const bar = [{ text: 'mode ' }, { text: '    ', bg: 4 }];
-    expect(fitLine(bar)).toEqual({ spans: bar, rule: false });
-    expect(fitLine([{ text: ' x  ', inverse: true }]).spans).toEqual([{ text: ' x  ', inverse: true }]);
-  });
-
-  it('marks a line of box-drawing rules, which is clipped to the width instead of wrapped', () => {
-    expect(fitLine([{ text: '────────', fg: 8 }, { text: '  ' }]).rule).toBe(true);
-    expect(fitLine([{ text: '╰──────╯' }]).rule).toBe(true);
-    expect(fitLine([{ text: '╭──── Claude ────╮' }]).rule).toBe(false);
-    expect(fitLine([{ text: '--' }]).rule).toBe(false);
-    expect(fitLine([]).rule).toBe(false);
-  });
-});
-
 describe('answer sheet', () => {
   const DIALOG = { empty: false, dialog: true, working: false, inMode: false, exited: false };
   const QUESTION: AnswerSheet = {
@@ -2040,7 +2149,10 @@ describe('answer sheet', () => {
 
   it('shows the keys and the Screen tab for a dialog without a sheet, and for one whose answer was refused', async () => {
     const none = await sheetPage(undefined);
-    expect(none.visible(none.$('.keys'))).toBe(true);
+    // On the Screen tab, the terminal box with the dialog's digits.
+    expect(none.visible(none.$('.term-input'))).toBe(true);
+    expect(none.$$('.term-digits button').map((b) => b.textContent)).toEqual(['1', '2', '3']);
+    expect(none.visible(none.$('.keys'))).toBe(false);
     expect(none.visible(none.$('.panel.screen'))).toBe(true);
     dom?.window.close();
     const p = await sheetPage(BASH, () => ({ status: 409, body: { error: 'DevDesk stopped answering: it expected the dialog to close. Finish on the Screen tab.', code: 'blocked' } }));
@@ -2048,7 +2160,7 @@ describe('answer sheet', () => {
     await p.settle();
     expect(p.$('.dock-notice .notice-text')!.textContent).toMatch(/Finish on the Screen tab/);
     expect(p.visible(p.$('.sheet'))).toBe(false);
-    expect(p.visible(p.$('.keys'))).toBe(true);
+    expect(p.visible(p.$('.term-input'))).toBe(true);
     expect(p.visible(p.$('.panel.screen'))).toBe(true);
     tap(p.$('.tabs .tab')!);
     tap(p.$('.keys .show-screen')!);
@@ -2196,7 +2308,7 @@ describe('answer sheet', () => {
       await p.settle();
       expect(p.calls.filter((c) => c.method === 'POST')).toHaveLength(1);
       expect(p.visible(p.$('.sheet'))).toBe(false);
-      expect(p.visible(p.$('.keys'))).toBe(true);
+      expect(p.visible(p.$('.term-input'))).toBe(true);
     });
   });
 
@@ -2630,18 +2742,6 @@ describe('polish: following a new session, starting up, the header, tool rows, t
     expect(calls()[2].querySelector('.tool-out')!.textContent).toBe('total 0');
   });
 
-  it('clears the "no terminal screen" note once rows come, and puts A− and A+ beside the tabs, not over the rows', async () => {
-    const d = detail(card(), { screen: [] });
-    const p = await page((m, url) => (m === 'GET' && url === 'api/sessions/s1' ? { status: 200, body: d } : undefined), '#/s/s1');
-    p.$$('.tabs .tab').find((t) => t.textContent === 'Screen')!.click();
-    expect(p.$('.panel.screen .term')!.textContent).toBe('This session has no terminal screen.');
-    const es = p.streams.find((x) => x.url === 'api/sessions/s1/screen')!;
-    es.emit('screen', { cols: 80, rows: 24, drop: 0, keep: 0, lines: [[{ text: '❯ hello' }]] });
-    expect([...p.$$('.panel.screen .term .row')].map((r) => r.textContent)).toEqual(['❯ hello']);
-    expect(p.$('.tab-bar .screen-zoom')).not.toBeNull();
-    expect(p.$('.panels .screen-zoom')).toBeNull();
-    expect(p.visible(p.$('.tab-bar .screen-zoom'))).toBe(true);
-  });
 });
 
 describe('the detail stream', () => {

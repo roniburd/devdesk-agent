@@ -1,14 +1,14 @@
-import { execFileSync } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { applyScreenFrame, screenDiff } from '../../src/core/web/screenDiff';
-import { ControlParser, focusEventsArgs, isWatchArgs, paneSizeArgs, parseControlLine, parsePaneSize, screenCaptureArgs, watchArgs } from '../../src/core/web/screenStream';
+import { attachArgs, captureCommand, ControlParser, geometryCommand, parseControlLine, parseGeometry, reclaimCommand } from '../../src/core/web/screenStream';
 import { isMutating, parseKeyBody, parseRoute } from '../../src/core/web/routes';
-import type { ScreenEnd, ScreenFrame } from '../../src/core/web/types';
-import { type ControlProcess, MAX_SCREENS, ScreenHub } from '../../src/web/screenStream';
+import { seedBytes } from '../../src/core/web/terminal';
+import type { ScreenEnd, TermSize } from '../../src/core/web/types';
+import { type ControlProcess, GUARD_MS, MAX_SCREENS, ScreenHub, type ScreenSink } from '../../src/web/screenStream';
 
 describe('control-mode protocol', () => {
-  it('classifies lines', () => {
-    expect(parseControlLine('%output %3 hi\\012')).toEqual({ kind: 'output', pane: '%3' });
+  it('classifies lines, with the bytes of output', () => {
+    expect(parseControlLine('%output %3 hi\\012')).toEqual({ kind: 'output', pane: '%3', bytes: Buffer.from('hi\n') });
     expect(parseControlLine('%layout-change @1 x')).toEqual({ kind: 'layout' });
     expect(parseControlLine('%begin 1 2 0')).toEqual({ kind: 'begin' });
     expect(parseControlLine('%end 1 2 0')).toEqual({ kind: 'end', error: false });
@@ -17,61 +17,45 @@ describe('control-mode protocol', () => {
     expect(parseControlLine('%window-renamed @1 x')).toEqual({ kind: 'other' });
   });
 
-  it('splits replies from notifications across chunks, skipping the attach reply', () => {
+  it('splits replies from notifications across chunks, skipping the attach reply; a captured `%end` line is not the end', () => {
     const got: string[] = [];
     const p = new ControlParser({
-      changed: (pane) => got.push(`changed ${pane}`),
+      output: (pane, b) => got.push(`output ${pane} ${b.toString('latin1')}`),
+      layout: () => got.push('layout'),
       reply: (lines, error) => got.push(`reply ${error} ${lines.join('|')}`),
       exit: (r) => got.push(`exit ${r}`),
     });
     p.push('%begin 1 1 0\n%end 1 1 0\n%output %1 a\\012\n%beg');
-    p.push('in 1 2 1\nline one\n%output %1 not output\n%end 1 2 1\n%layout-change @1 x\n%begin 1 3 1\nbad\n%error 1 3 1\n%exit detached\n');
-    expect(got).toEqual(['changed %1', 'reply false line one|%output %1 not output', 'changed undefined', 'reply true bad', 'exit detached']);
+    p.push('in 1 2 1\nline one\n%end 9 9 9\n%output %1 not output\n%end 1 2 1\n%layout-change @1 x\n%begin 1 3 1\nbad\n%error 1 3 1\n%exit detached\n');
+    expect(got).toEqual(['output %1 a\n', 'reply false line one|%end 9 9 9|%output %1 not output', 'layout', 'reply true bad', 'exit detached']);
   });
 
-  it('attaches by session id with ignore-size, and reads only', () => {
-    expect(watchArgs('$3')).toEqual(['-C', 'attach-session', '-f', 'ignore-size', '-t', '$3']);
-    expect(() => watchArgs('=x; kill-server')).toThrow();
-    expect(screenCaptureArgs('%7')).toEqual(['capture-pane', '-p', '-e', '-S', '-200', '-t', '%7']);
-    expect(paneSizeArgs('%7')).toEqual(['display-message', '-p', '-t', '%7', '#{pane_width} #{pane_height}']);
-    expect(() => screenCaptureArgs('=x; kill-server')).toThrow();
-    for (const ok of [screenCaptureArgs('%7'), paneSizeArgs('%7'), focusEventsArgs()]) expect(isWatchArgs(ok)).toBe(true);
-    for (const bad of [['refresh-client', '-C', '40x20'], ['send-keys', '-t', '%7', '-H', '61'], ['switch-client', '-t', '%7'], ['resize-window', '-x', '40'], ['capture-pane', '-p', '-e', '-S', '-200', '-t', '%7;kill-server'], ['display-message', '-p', '-t', '%7', '#{pane_pid}']]) {
-      expect(isWatchArgs(bad)).toBe(false);
-    }
-    expect(parsePaneSize('180 50')).toEqual({ cols: 180, rows: 50 });
-    expect(parsePaneSize('x')).toBeUndefined();
-  });
-});
-
-describe('screenDiff', () => {
-  it('finds a scroll, an append, a change at the bottom and a redraw', () => {
-    expect(screenDiff([], ['a'])).toEqual({ drop: 0, keep: 0 });
-    expect(screenDiff(['a', 'b', 'c'], ['a', 'b', 'c', 'd'])).toEqual({ drop: 0, keep: 3 });
-    expect(screenDiff(['a', 'b', 'c', 'd'], ['b', 'c', 'd', 'e'])).toEqual({ drop: 1, keep: 3 });
-    expect(screenDiff(['a', 'b', 'c', 'd'], ['a', 'b', 'x', 'y'])).toEqual({ drop: 0, keep: 2 });
-    expect(screenDiff(['a', 'b'], ['x', 'y'])).toEqual({ drop: 0, keep: 0 });
-  });
-
-  it('applies frames back to the same lines', () => {
-    const cases: [string[], string[]][] = [
-      [['a', 'b', 'c', 'd'], ['b', 'c', 'd', 'e', 'f']],
-      [['a', 'b', 'c'], ['a', 'x']],
-      [[], ['a']],
-    ];
-    for (const [prev, next] of cases) {
-      const { drop, keep } = screenDiff(prev, next);
-      expect(applyScreenFrame(prev, { drop, keep, lines: next.slice(keep) })).toEqual(next);
-    }
+  it('attaches by session id and builds its commands only for real ids', () => {
+    expect(attachArgs('$3')).toEqual(['-C', 'attach-session', '-t', '$3']);
+    expect(() => attachArgs('=x; kill-server')).toThrow();
+    expect(captureCommand('%7')).toBe('capture-pane -p -e -S -200 -t %7');
+    expect(geometryCommand('%7')).toBe("display-message -p -t %7 '#{pane_width} #{pane_height} #{cursor_x} #{cursor_y}'");
+    expect(reclaimCommand('%7')).toBe('switch-client -t %7');
+    for (const f of [captureCommand, geometryCommand, reclaimCommand]) expect(() => f('%7;kill-server')).toThrow();
+    expect(parseGeometry('180 50 3 49')).toEqual({ cols: 180, rows: 50, x: 3, y: 49 });
+    expect(parseGeometry('180 50')).toBeUndefined();
+    expect(parseGeometry('0 50 0 0')).toBeUndefined();
   });
 });
 
 describe('screen routes', () => {
-  it('routes the screen stream, and the terminal routes and settings are gone', () => {
+  it('routes the screen stream, its input and size, and the old terminal routes stay gone', () => {
     expect(parseRoute('GET', '/api/sessions/abc/screen')).toEqual({ kind: 'screen', id: 'abc' });
+    expect(parseRoute('GET', '/api/sessions/abc/screen?cols=80&rows=24')).toEqual({ kind: 'screen', id: 'abc' });
     expect(parseRoute('POST', '/api/sessions/abc/screen')).toEqual({ status: 405 });
+    expect(parseRoute('POST', '/api/sessions/abc/screen/input')).toEqual({ kind: 'screenInput', id: 'abc' });
+    expect(parseRoute('POST', '/api/sessions/abc/screen/size')).toEqual({ kind: 'screenSize', id: 'abc' });
+    expect(parseRoute('GET', '/api/sessions/abc/screen/input')).toEqual({ status: 405 });
+    expect(parseRoute('GET', '/api/sessions/abc/screen/size')).toEqual({ status: 405 });
     expect(isMutating({ kind: 'screen', id: 'a' })).toBe(false);
-    for (const p of ['/api/sessions/abc/term', '/api/sessions/abc/term/input', '/api/sessions/abc/term/resize', '/api/settings', '/term.js', '/term.css']) {
+    expect(isMutating({ kind: 'screenInput', id: 'a' })).toBe(true);
+    expect(isMutating({ kind: 'screenSize', id: 'a' })).toBe(true);
+    for (const p of ['/api/sessions/abc/term', '/api/sessions/abc/term/input', '/api/sessions/abc/screen/other', '/api/settings', '/term.css']) {
       expect(parseRoute('GET', p)).toEqual({ status: 404 });
       expect(parseRoute('POST', p)).toEqual({ status: 404 });
     }
@@ -80,29 +64,37 @@ describe('screen routes', () => {
   it('takes the tray flag on a key, and nothing else', () => {
     expect(parseKeyBody({ key: 'Up', tray: true })).toEqual({ key: 'Up', tray: true });
     expect(parseKeyBody({ key: 'Up', tray: false })).toEqual({ key: 'Up' });
-    expect(parseKeyBody({ key: 'C-c' })).toEqual({ key: 'C-c' });
-    expect(parseKeyBody({ key: 'Up', tray: 'yes' })).toMatchObject({ status: 400 });
     expect(parseKeyBody({ key: 'C-z' })).toMatchObject({ status: 400 });
   });
 });
 
 /**
- * A fake control client: it answers the capture and size reads from `screen` and `size`, records every line written,
- * and plays %output when the test calls `output()`.
+ * A fake control client: it answers each command line written to it as tmux would (a reply block per command, the
+ * capture from `screen` and the geometry from `geo`), records the lines, and plays %output when the test asks.
  */
-function fakeTmux(o: { focus?: 'on' | 'off' } = {}) {
+function fakeTmux() {
   const ran: string[][] = [];
   const spawned: string[][] = [];
-  const procs: Array<{ data?: (c: string) => void; exit?: (r: string | undefined) => void; ended: boolean }> = [];
-  let screen = ['one', 'two'];
-  let size = '120 40';
+  const procs: Array<{ data?: (c: string) => void; exit?: (r: string | undefined) => void; ended: boolean; written: string[] }> = [];
+  const screen = ['one', 'two'];
+  let geo = '120 40 3 1';
+  let n = 10;
+  const block = (lines: string[]) => {
+    n++;
+    return `%begin 1 ${n} 1\n${lines.map((l) => `${l}\n`).join('')}%end 1 ${n} 1\n`;
+  };
   const spawn = (_bin: string, args: string[]): ControlProcess => {
     spawned.push(args);
-    const p: (typeof procs)[number] = { ended: false };
+    const p: (typeof procs)[number] = { ended: false, written: [] };
     procs.push(p);
-    // The attach's own reply, once the watcher listens.
+    // The attach's own reply, once the stream listens.
     queueMicrotask(() => p.data?.('%begin 1 1 0\n%end 1 1 0\n'));
     return {
+      write: (line) => {
+        p.written.push(line);
+        const replies = line.split(' ; ').map((c) => (c.startsWith('capture-pane') ? block(screen) : c.startsWith('display-message') ? block([geo]) : block([])));
+        queueMicrotask(() => p.data?.(replies.join('')));
+      },
       end: () => {
         p.ended = true;
         queueMicrotask(() => p.exit?.(undefined));
@@ -114,11 +106,8 @@ function fakeTmux(o: { focus?: 'on' | 'off' } = {}) {
   };
   const run = async (_server: string, args: string[]) => {
     ran.push(args);
-    if (args[0] === 'capture-pane') return `${screen.join('\n')}\n`;
-    if (args[0] === 'show-options') return `${o.focus ?? 'off'}\n`;
     if (args[0] === 'display-message' && args[4] === '#{session_id}') return '$2\n';
-    if (args[0] === 'display-message') return `${size}\n`;
-    throw new Error(`unknown command ${args[0]}`);
+    throw new Error(`unknown command ${args.join(' ')}`);
   };
   return {
     spawn,
@@ -126,107 +115,173 @@ function fakeTmux(o: { focus?: 'on' | 'off' } = {}) {
     ran,
     spawned,
     procs,
-    setScreen: (s: string[]) => (screen = s),
-    setSize: (s: string) => (size = s),
-    output: (pane = '%5', i = procs.length - 1) => procs[i].data?.(`%output ${pane} x\\012\n`),
+    setGeo: (g: string) => (geo = g),
+    output: (data: string, pane = '%5', i = procs.length - 1) => procs[i].data?.(`%output ${pane} ${data}\n`),
+    written: (i = procs.length - 1) => procs[i].written,
   };
 }
 
 const flush = async (ms = 0) => {
   await vi.advanceTimersByTimeAsync(ms);
-  for (let i = 0; i < 5; i++) await Promise.resolve();
+  for (let i = 0; i < 10; i++) await Promise.resolve();
 };
 
 describe('ScreenHub with a fake tmux', () => {
   afterEach(() => vi.useRealTimers());
 
-  const setup = (t: ReturnType<typeof fakeTmux>, idleMs = 60_000) =>
-    new ScreenHub({ bin: 'tmux', log: () => {}, run: t.run, spawn: t.spawn, idleMs, debounceMs: 120, pollMs: 250 });
+  const SIZE: TermSize = { cols: 60, rows: 20 };
+  const setup = (t: ReturnType<typeof fakeTmux>, o: { idleMs?: number; guard?: (s: string, p: string) => Promise<string | undefined> } = {}) =>
+    new ScreenHub({ bin: 'tmux', log: () => {}, run: t.run, spawn: t.spawn, idleMs: o.idleMs ?? 60_000, flushMs: 16, guard: o.guard ?? (async () => undefined) });
   const sink = () => {
-    const frames: ScreenFrame[] = [];
+    const sizes: TermSize[] = [];
+    const data: Buffer[] = [];
     const ends: ScreenEnd[] = [];
-    return { frames, ends, sink: { frame: (f: ScreenFrame) => frames.push(f), end: (e: ScreenEnd) => ends.push(e) } };
+    const s: ScreenSink = { size: (x) => sizes.push(x), data: (b) => data.push(b), end: (e) => ends.push(e) };
+    return { sizes, data, ends, sink: s };
+  };
+  const opened = async (hub: ScreenHub, s: ReturnType<typeof sink>, user = 'roni') => {
+    const open = hub.open('uxlab', '%5', SIZE, user, s.sink);
+    await flush();
+    return (await open) as string;
   };
 
-  it('sends the screen, then what changed after a burst of output, debounced; never sizes or types', async () => {
+  it('attaches without ignore-size, takes the page size, then sends the pane size and its picture', async () => {
     vi.useFakeTimers();
     const t = fakeTmux();
     const hub = setup(t);
     const s = sink();
-    const open = hub.open('uxlab', '%5', s.sink);
-    await flush();
-    expect(typeof (await open)).toBe('string');
-    expect(t.spawned[0]).toEqual(['-L', 'uxlab', '-C', 'attach-session', '-f', 'ignore-size', '-t', '$2']);
-    expect(s.frames).toHaveLength(1);
-    expect(s.frames[0]).toMatchObject({ cols: 120, rows: 40, drop: 0, keep: 0 });
-    expect(s.frames[0].lines.map((l) => l.map((x) => x.text).join(''))).toEqual(['one', 'two']);
-
-    t.setScreen(['two', 'three', 'four']);
-    t.output();
-    t.output();
-    t.output('%9'); // another pane of the session: not this screen
-    await flush(50);
-    expect(s.frames).toHaveLength(1);
-    await flush(100);
-    expect(s.frames).toHaveLength(2);
-    expect(s.frames[1]).toMatchObject({ drop: 1, keep: 1 });
-    expect(s.frames[1].lines.map((l) => l.map((x) => x.text).join(''))).toEqual(['three', 'four']);
-
-    // Output that changed nothing sends nothing.
-    t.output();
-    await flush(200);
-    expect(s.frames).toHaveLength(2);
-    // A resize of the pane (a layout change) sends its new size.
-    t.setSize('80 24');
-    t.procs[0].data?.('%layout-change @1 abc\n');
-    await flush(200);
-    expect(s.frames.at(-1)).toMatchObject({ cols: 80, rows: 24, drop: 0, keep: 3, lines: [] });
-
-    // Every command run is a read (the session id lookup aside); nothing is ever written to the control client.
-    const reads = t.ran.filter((a) => a[4] !== '#{session_id}');
-    expect(reads.length).toBeGreaterThan(0);
-    for (const a of reads) expect(isWatchArgs(a)).toBe(true);
-    expect(t.ran.some((a) => /refresh-client|send-keys|resize|switch-client/.test(a[0]))).toBe(false);
+    const id = await opened(hub, s);
+    expect(typeof id).toBe('string');
+    expect(t.spawned[0]).toEqual(['-L', 'uxlab', '-C', 'attach-session', '-t', '$2']);
+    expect(t.written()).toEqual(['refresh-client -C 60x20', 'switch-client -t %5', `${captureCommand('%5')} ; ${geometryCommand('%5')}`]);
+    expect(s.sizes).toEqual([{ cols: 120, rows: 40 }]);
+    expect(s.data).toHaveLength(1);
+    expect(s.data[0]).toEqual(seedBytes(Buffer.from('one\ntwo'), { x: 3, y: 1 }));
     hub.closeAll();
     expect(s.ends).toEqual([{ code: 'ended', reason: 'Web access stopped.' }]);
     expect(t.procs[0].ended).toBe(true);
   });
 
-  it('with focus-events on, never attaches (that would focus the pane): it reads the pane, faster while it changes', async () => {
-    vi.useFakeTimers();
-    const t = fakeTmux({ focus: 'on' });
-    const hub = setup(t);
-    const s = sink();
-    const open = hub.open('uxlab', '%5', s.sink);
-    await flush();
-    await open;
-    expect(t.spawned).toEqual([]);
-    expect(s.frames).toHaveLength(1);
-    t.setScreen(['one', 'two', 'three']);
-    await flush(260);
-    expect(s.frames).toHaveLength(2);
-    expect(s.frames[1]).toMatchObject({ drop: 0, keep: 2 });
-    const before = t.ran.length;
-    await flush(5000);
-    // Unchanged, it reads less often (at most once a second).
-    expect(t.ran.length - before).toBeLessThan(2 * 2 * 20);
-    for (const a of t.ran) expect(isWatchArgs(a)).toBe(true);
-    hub.closeAll();
-    const after = t.ran.length;
-    await flush(3000);
-    expect(t.ran.length).toBe(after);
-  });
-
-  it('closes after its idle time', async () => {
+  it('forwards output bytes exactly, gathered, only for its pane, a character split across lines whole', async () => {
     vi.useFakeTimers();
     const t = fakeTmux();
-    const hub = setup(t, 5000);
+    const hub = setup(t);
     const s = sink();
-    const open = hub.open('uxlab', '%5', s.sink);
+    await opened(hub, s);
+    t.output('h\xc3');
+    t.output('\xa9\\033[1m');
+    t.output('other pane', '%9');
+    await flush(5);
+    expect(s.data).toHaveLength(1);
+    await flush(20);
+    expect(s.data).toHaveLength(2);
+    expect(s.data[1]).toEqual(Buffer.from('hé\x1b[1m', 'utf8'));
+    hub.closeAll();
+  });
+
+  it('sends the pane size again when a layout change resized it, and not when it did not', async () => {
+    vi.useFakeTimers();
+    const t = fakeTmux();
+    const hub = setup(t);
+    const s = sink();
+    await opened(hub, s);
+    t.procs[0].data?.('%layout-change @1 abc\n');
+    await flush(5);
+    expect(s.sizes).toHaveLength(1);
+    t.setGeo('60 20 0 0');
+    t.procs[0].data?.('%layout-change @1 abc\n');
+    await flush(5);
+    expect(s.sizes).toEqual([{ cols: 120, rows: 40 }, { cols: 60, rows: 20 }]);
+    hub.closeAll();
+  });
+
+  it('types a batch once, in order, taking the window back first; another user or stream is refused', async () => {
+    vi.useFakeTimers();
+    const t = fakeTmux();
+    const hub = setup(t);
+    const s = sink();
+    const id = await opened(hub, s);
+    const before = t.written().length;
+    expect(await hub.input(id, 'roni', '%5', 1, [{ text: 'hi' }, { key: 'Enter' }])).toEqual({ status: 200 });
+    expect(t.written().slice(before)).toEqual(['switch-client -t %5', 'send-keys -t %5 -H 68 69', 'send-keys -t %5 Enter']);
+    // The same batch again (a retried POST), or an older one: nothing typed.
+    expect(await hub.input(id, 'roni', '%5', 1, [{ text: 'hi' }])).toEqual({ status: 200 });
+    expect(await hub.input(id, 'roni', '%5', 0, [{ text: 'hi' }])).toEqual({ status: 200 });
+    expect(t.written()).toHaveLength(before + 3);
+    expect(await hub.input(id, 'someone', '%5', 2, [{ text: 'x' }])).toMatchObject({ status: 404 });
+    expect(await hub.input(id, 'roni', '%6', 2, [{ text: 'x' }])).toMatchObject({ status: 404 });
+    expect(await hub.input('nope', 'roni', '%5', 2, [{ text: 'x' }])).toMatchObject({ status: 404 });
+    expect(t.written()).toHaveLength(before + 3);
+    hub.closeAll();
+  });
+
+  it('types batches sent at once in seq order', async () => {
+    vi.useFakeTimers();
+    const t = fakeTmux();
+    const hub = setup(t);
+    const s = sink();
+    const id = await opened(hub, s);
+    const before = t.written().length;
+    const a = hub.input(id, 'roni', '%5', 1, [{ text: 'a' }]);
+    const b = hub.input(id, 'roni', '%5', 2, [{ text: 'b' }]);
     await flush();
-    await open;
+    await Promise.all([a, b]);
+    expect(t.written().slice(before).filter((l) => l.startsWith('send-keys'))).toEqual(['send-keys -t %5 -H 61', 'send-keys -t %5 -H 62']);
+    hub.closeAll();
+  });
+
+  it('refuses input when Claude is not running in the pane, typing nothing, and checks again only after GUARD_MS', async () => {
+    vi.useFakeTimers();
+    const t = fakeTmux();
+    const refused = "Claude isn't running in this pane, so nothing was typed.";
+    let why: string | undefined = refused;
+    let checks = 0;
+    const hub = setup(t, {
+      guard: async () => {
+        checks++;
+        return why;
+      },
+    });
+    const s = sink();
+    const id = await opened(hub, s);
+    const before = t.written().length;
+    expect(await hub.input(id, 'roni', '%5', 1, [{ text: 'rm -rf x' }, { key: 'Enter' }])).toEqual({ status: 409, error: refused });
+    expect(await hub.input(id, 'roni', '%5', 1, [{ text: 'x' }])).toMatchObject({ status: 409 });
+    expect(checks).toBe(1);
+    expect(t.written()).toHaveLength(before);
+    why = undefined;
+    await flush(GUARD_MS);
+    // The refused batch's seq was not used up: the page's retry types it.
+    expect(await hub.input(id, 'roni', '%5', 1, [{ text: 'x' }])).toEqual({ status: 200 });
+    expect(checks).toBe(2);
+    expect(t.written().slice(before)).toContain('send-keys -t %5 -H 78');
+    hub.closeAll();
+  });
+
+  it('resizes through the control client', async () => {
+    vi.useFakeTimers();
+    const t = fakeTmux();
+    const hub = setup(t);
+    const s = sink();
+    const id = await opened(hub, s);
+    const before = t.written().length;
+    expect(await hub.resize(id, 'roni', '%5', { cols: 40, rows: 30 })).toEqual({ status: 200 });
+    expect(t.written().slice(before)).toEqual(['refresh-client -C 40x30', 'switch-client -t %5']);
+    expect(await hub.resize(id, 'other', '%5', { cols: 40, rows: 30 })).toMatchObject({ status: 404 });
+    hub.closeAll();
+  });
+
+  it('closes after its idle time without input, and input keeps it open', async () => {
+    vi.useFakeTimers();
+    const t = fakeTmux();
+    const hub = setup(t, { idleMs: 5000 });
+    const s = sink();
+    const id = await opened(hub, s);
+    await flush(4000);
+    await hub.input(id, 'roni', '%5', 1, [{ text: 'x' }]);
+    await flush(4000);
     expect(hub.size).toBe(1);
-    await flush(5000);
+    await flush(1100);
     expect(s.ends.map((e) => e.code)).toEqual(['idle']);
     expect(hub.size).toBe(0);
   });
@@ -236,16 +291,10 @@ describe('ScreenHub with a fake tmux', () => {
     const t = fakeTmux();
     const hub = setup(t);
     const ids: string[] = [];
-    for (let i = 0; i < MAX_SCREENS; i++) {
-      const open = hub.open('uxlab', '%5', sink().sink);
-      await flush();
-      ids.push((await open) as string);
-    }
-    expect(await hub.open('uxlab', '%5', sink().sink)).toBe('busy');
+    for (let i = 0; i < MAX_SCREENS; i++) ids.push(await opened(hub, sink()));
+    expect(await hub.open('uxlab', '%5', SIZE, 'roni', sink().sink)).toBe('busy');
     hub.close(ids[0]);
-    const again = hub.open('uxlab', '%5', sink().sink);
-    await flush();
-    expect(await again).not.toBe('busy');
+    expect(await opened(hub, sink())).not.toBe('busy');
     hub.closeAll();
     expect(hub.size).toBe(0);
   });
@@ -255,12 +304,10 @@ describe('ScreenHub with a fake tmux', () => {
     const t = fakeTmux();
     const hub = setup(t);
     const s = sink();
-    const open = hub.open('uxlab', '%5', s.sink);
-    await flush();
-    await open;
+    await opened(hub, s);
     t.procs[0].exit?.(undefined);
     expect(s.ends.map((e) => e.code)).toEqual(['ended']);
-    await expect(hub.open('uxlab', '%5; kill-server', s.sink)).rejects.toThrow();
+    await expect(hub.open('uxlab', '%5; kill-server', SIZE, 'roni', s.sink)).rejects.toThrow();
   });
 });
 
@@ -277,61 +324,67 @@ describe.skipIf(!hasTmux)('ScreenHub against a real tmux', () => {
   const wait = async (ok: () => boolean, ms = 3000) => {
     for (const end = Date.now() + ms; Date.now() < end && !ok(); ) await new Promise((r) => setTimeout(r, 30));
   };
+  let desk: ChildProcess | undefined;
   afterEach(() => {
+    desk?.kill();
+    desk = undefined;
     try {
       t('kill-server');
     } catch {
       // already gone
     }
   });
-
-  it('streams the pane with its history, keeps the window size, and ends with the session', async () => {
-    t('new-session', '-d', '-s', 'claude', '-x', '150', '-y', '20', 'sh');
-    const pane = t('display', '-p', '-t', '=claude:', '#{pane_id}');
-    const hub = new ScreenHub({
+  const hubFor = () =>
+    new ScreenHub({
       bin: 'tmux',
       configFile: '/dev/null',
       configServer: server,
       log: () => {},
       run: async (_s, args) => execFileSync('tmux', ['-L', server, ...args]).toString(),
+      guard: async () => undefined,
     });
-    const frames: ScreenFrame[] = [];
+  const size = (pane: string) => t('display', '-p', '-t', pane, '#{pane_width}x#{pane_height}');
+
+  it('sizes the pane to the page, streams its picture and output, types into it, and gives the size back on close', async () => {
+    t('new-session', '-d', '-s', 'claude', '-x', '150', '-y', '40', 'sh');
+    const pane = t('display', '-p', '-t', '=claude:', '#{pane_id}');
+    t('send-keys', '-t', pane, 'for i in $(seq 1 60); do echo row-$i; done', 'Enter');
+    await wait(() => t('capture-pane', '-p', '-t', pane).includes('row-60'));
+    // The desktop: another client, 100x30, attached before the page.
+    desk = spawn('tmux', ['-L', server, '-C', 'attach-session', '-t', '=claude'], { stdio: ['pipe', 'ignore', 'ignore'] });
+    desk.stdin?.write('refresh-client -C 100x30\n');
+    await wait(() => size(pane) === '100x30');
+    expect(size(pane)).toBe('100x30');
+    const hub = hubFor();
+    const data: Buffer[] = [];
+    const sizes: TermSize[] = [];
     let ended: ScreenEnd | undefined;
-    let lines: ScreenFrame['lines'] = [];
-    const id = await hub.open(server, pane, {
-      frame: (f) => {
-        frames.push(f);
-        lines = applyScreenFrame(lines, f);
-      },
-      end: (e) => (ended = e),
-    });
+    const id = (await hub.open(server, pane, { cols: 60, rows: 20 }, 'roni', { size: (s) => sizes.push(s), data: (b) => data.push(b), end: (e) => (ended = e) })) as string;
     expect(typeof id).toBe('string');
-    expect(frames[0]).toMatchObject({ cols: 150, rows: 20 });
-    t('send-keys', '-t', pane, 'for i in $(seq 1 60); do echo row-$i; done; echo héllo', 'Enter');
-    const text = () => lines.map((l) => l.map((s) => s.text).join(''));
-    await wait(() => text().includes('héllo'));
-    expect(text()).toContain('héllo');
-    // History above the visible 20 rows came too.
+    expect(size(pane)).toBe('60x20');
+    expect(sizes[0]).toEqual({ cols: 60, rows: 20 });
+    const text = () => Buffer.concat(data).toString('utf8');
+    // History above the visible 20 rows came in the picture.
     expect(text()).toContain('row-30');
-    expect(t('display', '-p', '-t', pane, '#{window_width}x#{window_height}')).toBe('150x20');
+    expect(await hub.input(id, 'roni', pane, 1, [{ text: 'echo héllo' }, { key: 'Enter' }])).toEqual({ status: 200 });
+    await wait(() => text().includes('\r\nhéllo'));
+    expect(text()).toContain('\r\nhéllo');
+    hub.close(id);
+    await wait(() => size(pane) !== '60x20');
+    expect(size(pane)).toBe('100x30');
+    expect(ended?.code).toBe('ended');
+    expect(hub.size).toBe(0);
+  });
+
+  it('ends with the session', async () => {
+    t('new-session', '-d', '-s', 'claude', '-x', '100', '-y', '20', 'sh');
+    const pane = t('display', '-p', '-t', '=claude:', '#{pane_id}');
+    const hub = hubFor();
+    let ended: ScreenEnd | undefined;
+    await hub.open(server, pane, { cols: 60, rows: 20 }, 'roni', { size: () => {}, data: () => {}, end: (e) => (ended = e) });
     t('kill-session', '-t', '=claude');
     await wait(() => ended !== undefined);
     expect(ended).toBeDefined();
     expect(hub.size).toBe(0);
-  });
-
-  it('sends the pane no focus event with focus-events on (it reads instead of attaching), and still streams it', async () => {
-    t('new-session', '-d', '-s', 'claude', '-x', '100', '-y', '20', "printf '\\033[?1004h'; cat -v");
-    t('set', '-g', 'focus-events', 'on');
-    const pane = t('display', '-p', '-t', '=claude:', '#{pane_id}');
-    const hub = new ScreenHub({ bin: 'tmux', configFile: '/dev/null', configServer: server, log: () => {}, run: async (_s, args) => execFileSync('tmux', ['-L', server, ...args]).toString() });
-    let lines: ScreenFrame['lines'] = [];
-    await hub.open(server, pane, { frame: (f) => (lines = applyScreenFrame(lines, f)), end: () => {} });
-    t('send-keys', '-t', pane, 'hello', 'Enter');
-    await wait(() => lines.some((l) => l.map((s) => s.text).join('').includes('hello')));
-    expect(lines.some((l) => l.map((s) => s.text).join('').includes('hello'))).toBe(true);
-    expect(t('capture-pane', '-p', '-t', pane)).not.toContain('^[[I');
-    expect(t('list-clients', '-F', '#{client_flags}')).toBe('');
-    hub.closeAll();
   });
 });

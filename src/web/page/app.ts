@@ -34,6 +34,7 @@ import { afterTap, draft, growRows, keepDraft, keepFocus, trackViewport, unsent 
 import { h, sentenceCase, sessionHref } from './dom';
 import { TurnList } from './turns';
 import { liveScreen } from './liveScreen';
+import { termInput } from './termInput';
 import { DEFAULT_CHOICE } from '../../core/composer';
 import { boxAction, replyAction, replyMenu } from '../../core/web/promptBox';
 import { promptTools } from './promptTools';
@@ -696,7 +697,6 @@ function sessionView(id: string): View {
   let sending = false;
   let timer: number | undefined;
   let turnsShown = false;
-  let screenKey = '';
   let last: SessionDetail | undefined;
   /** What the notice says now: a load's failure, an action's error (a 409), the typed-text note, or a plain note. */
   let noticeKind: 'load' | 'action' | 'typed' | 'note' | undefined;
@@ -822,16 +822,21 @@ function sessionView(id: string): View {
     transcript: h('section', { class: 'panel transcript', attrs: { role: 'tabpanel' } }, turns, pendingList),
     screen: h('section', { class: 'panel screen', attrs: { role: 'tabpanel', 'aria-label': 'Screen' } }),
   };
-  // The Screen tab's pane, live while it shows and the page is visible; the dot on its tab says so.
+  // The Screen tab: the pane as a real terminal while it shows and the page is visible (the dot on its tab says so),
+  // with the terminal box under it in the dock.
   const screen = liveScreen(id, {
-    panel: panels.screen,
-    pinned: () => pinned.screen,
-    repin: () => repin(),
     liveChanged: (on) => {
       const dot = tabButtons.screen.querySelector<HTMLElement>('.live-dot');
       if (dot) dot.hidden = !on;
       tabButtons.screen.setAttribute('aria-label', on ? 'Screen, live' : 'Screen');
     },
+    failed: (message) => say(message, 'action'),
+  });
+  const termBox = termInput({ send: (ops) => screen.send(ops) });
+  termBox.el.hidden = true;
+  // A tap on the terminal brings up the keyboard for the box.
+  panels.screen.addEventListener('click', () => {
+    if (!termBox.el.hidden && !window.getSelection()?.toString()) termBox.focus();
   });
   panels.screen.append(screen.paused, screen.note, screen.el);
   screen.zoom.hidden = true;
@@ -1086,7 +1091,7 @@ function sessionView(id: string): View {
   let planShown = false;
   const endedBox = h('div', { class: 'ended', attrs: { role: 'status' } });
   endedBox.hidden = true;
-  const talk = h('div', { class: 'dock-talk' }, reply, keys, sheetBox);
+  const talk = h('div', { class: 'dock-talk' }, reply, keys, sheetBox, termBox.el);
   const dock = h('footer', { class: 'dock' }, notice, strip, talk, endedBox);
   keys.hidden = true;
   // A tap aimed at the controls the dock just replaced lands on the new ones: ignore it.
@@ -1182,6 +1187,7 @@ function sessionView(id: string): View {
     tabButtons.transcript.textContent = planShown ? 'Plan' : 'Transcript';
     screen.zoom.hidden = t !== 'screen';
     showLive();
+    if (!ended) showDock();
     if (t === 'screen') toEnd('screen');
     if (t !== 'transcript') newPill.hidden = true;
   }
@@ -1405,11 +1411,6 @@ function sessionView(id: string): View {
       if (pinned.transcript) repin();
       else if (changed && tab === 'transcript') newPill.hidden = false;
     }
-    const sk = JSON.stringify(d.screen);
-    if (sk !== screenKey) {
-      screenKey = sk;
-      screen.showPoll(d.screen);
-    }
     const open = d.prompt.dialog;
     // A refused sheet gives way to the keys until the screen shows something else, or for FAILED_SHEET_MS.
     if (failedSheet && (d.sheet?.key !== failedSheet || Date.now() - failedAt > FAILED_SHEET_MS)) failedSheet = '';
@@ -1439,17 +1440,19 @@ function sessionView(id: string): View {
       window.setTimeout(() => talk.classList.remove('settling'), SWAP_GRACE_MS);
     }
     dialog = open;
+    termBox.setDialog(open ? (d.choices ?? 3) : undefined);
     showDock();
     if (open) tools.close();
     const canSend = card?.canSend ?? d.card.canSend;
     text.disabled = !canSend;
+    termBox.setEnabled(canSend);
     sendButton.disabled = sending || !canSend;
     if (!canSend) say('This session has no terminal to type into.', 'note');
     else {
       // Text already typed at Claude's prompt (not a dialog): a reply is refused until it is cleared, so say why up front.
       // Not right after this page's own send or key (a poll can catch the paste before its Enter, or a picker before it
       // counts as a dialog), and only when two polls in a row see it.
-      const typed = !open && !d.prompt.empty && !d.prompt.inMode && !d.prompt.exited && !card?.starting;
+      const typed = tab !== 'screen' && !open && !d.prompt.empty && !d.prompt.inMode && !d.prompt.exited && !card?.starting;
       typedPolls = typed ? typedPolls + 1 : 0;
       const showTyped = typed && typedPolls >= 2 && Date.now() >= quietUntil;
       if (showTyped && noticeKind !== 'action') say(TYPED_NOTE, 'typed');
@@ -1485,8 +1488,12 @@ function sessionView(id: string): View {
 
   /** The dock for the dialog as it is now: the reply box, or the sheet, or (without one) the dialog keys. */
   function showDock(): void {
-    reply.hidden = dialog;
-    keys.hidden = !dialog || !!sheetKey;
+    // On the Screen tab the terminal box takes what is typed, a dialog's answer included (its digits and arrows); an
+    // answer sheet still answers on either tab while it is open.
+    const term = tab === 'screen' && !sheetKey;
+    termBox.el.hidden = !term;
+    reply.hidden = term || dialog;
+    keys.hidden = term || !dialog || !!sheetKey;
     sheetBox.hidden = !sheetKey;
     dock.classList.toggle('dock-sheet', !!sheetKey);
     el.classList.toggle('sheet-open', !!sheetKey);
@@ -1539,6 +1546,7 @@ function sessionView(id: string): View {
     reply.hidden = true;
     keys.hidden = true;
     sheetBox.hidden = true;
+    termBox.el.hidden = true;
     showLive();
     say(undefined);
     endedBox.replaceChildren(h('strong', { text: message }), h('span', { text: 'Going back to your sessions…' }));
@@ -1573,6 +1581,7 @@ function sessionView(id: string): View {
     reply.hidden = true;
     keys.hidden = true;
     sheetBox.hidden = true;
+    termBox.el.hidden = true;
     text.disabled = true;
     sendButton.disabled = true;
     showLive();

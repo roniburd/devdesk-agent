@@ -2,6 +2,7 @@ import type { PermissionOptionKind } from '../acp';
 import type { SessionState } from '../sessions';
 import type { StateLook } from '../stateLooks';
 import type { ClaudeMode } from './claudeMode';
+import type { TermOp } from './terminal';
 
 /**
  * The web access JSON API, shared by the daemon (`src/web`) and the page (`src/web/page`). Only `WEB_KEYS`, `DIALOG_KEYS` and `TRAY_KEYS` are values,
@@ -303,20 +304,32 @@ export interface SendRequest extends RequestIds {
   text: string;
 }
 /**
- * One event of GET api/sessions/<id>/screen (`event: screen`), the live Screen tab: the pane's screen with up to
- * SCREEN_HISTORY lines of history above it, as what changed since the stream's last frame: drop `drop` lines from the
- * top of the lines the page has, keep the next `keep`, then append `lines`. The stream's first frame is whole (drop 0,
- * keep 0). `cols` and `rows`: the pane's size, which the page fits its font to. The stream ends with `event: end`
- * (`ScreenEnd`).
+ * GET api/sessions/<id>/screen?cols=&rows= is the Screen tab's terminal, an event stream: `hello` (`ScreenHello`, the
+ * stream's id, for its input), `size` (`TermSize`, the pane's size, which the page's terminal takes), `data` (`ScreenData`,
+ * the pane's output bytes in order, the first one its whole picture), and `end` (`ScreenEnd`) when it closes.
  */
-export interface ScreenFrame {
+export interface ScreenHello {
+  stream: string;
+}
+export interface TermSize {
   cols: number;
   rows: number;
-  drop: number;
-  keep: number;
-  lines: ScreenLine[];
 }
-/** Why the screen stream ended: `idle` (open for SCREEN_IDLE_MS), `busy` (too many open), `ended`, or tmux failed. */
+export interface ScreenData {
+  /** Bytes, base64. */
+  data: string;
+}
+/** POST api/sessions/<id>/screen/input: what the terminal box typed, batch `seq` of the stream (see core/web/terminal.ts). */
+export interface ScreenInputRequest {
+  stream: string;
+  seq: number;
+  ops: TermOp[];
+}
+/** POST api/sessions/<id>/screen/size: the page's terminal fits this size now. */
+export interface ScreenSizeRequest extends TermSize {
+  stream: string;
+}
+/** Why the screen stream ended: `idle` (SCREEN_IDLE_MS without typing), `busy` (too many open), `ended`, or tmux failed. */
 export interface ScreenEnd {
   reason: string;
   code: 'idle' | 'busy' | 'ended' | 'failed';

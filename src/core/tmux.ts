@@ -138,8 +138,10 @@ export async function listPanes(run: TmuxRunner, server?: string): Promise<TmuxP
 export const CLIENTS_FORMAT = ['#{client_session}', '#{client_flags}'].join(FIELD_SEP);
 
 /**
- * The sessions some client is attached to, from `list-clients -F CLIENTS_FORMAT`, leaving out web access's screen
- * watchers: control-mode clients with `ignore-size` (src/web/screenStream.ts), which only read the pane.
+ * The sessions some client is attached to, from `list-clients -F CLIENTS_FORMAT`, leaving out control-mode clients
+ * with `ignore-size`: they only read the pane, as the screen watchers of earlier web access versions did. Web access's
+ * Screen tab now attaches a client that sizes the window (src/web/screenStream.ts), so a session a phone shows counts
+ * as attached, and it is not parked while someone looks at it.
  */
 export function attachedSessions(out: string): Set<string> {
   const sessions = new Set<string>();

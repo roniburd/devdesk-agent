@@ -498,24 +498,14 @@ button, input, textarea { font: inherit; color: inherit; }
 .md-table .md-center { text-align: center; }
 .turn-body a { color: var(--blue); }
 
-/* The Screen tab: the pane at its own width, never wrapped. liveScreen.ts fits the font to the panel's width (down to
- * 9 px, times the zoom); wider than that, the panel scrolls sideways. A rule (a box-drawing line across the pane) is
- * clipped to the panel and never makes it wider. The page keeps the reader's place itself (overflow-anchor: none). */
-.screen { margin: 0 var(--pad) 12px; border-radius: 12px; background: var(--screen-bg); overflow: auto; overflow-anchor: none; }
-.term {
-  width: max-content;
-  min-width: 100%;
-  padding: 12px 10px;
-  color: var(--screen-fg);
-  font: 0.75rem/1.35 var(--mono);
-  white-space: pre;
-}
-.term .row { min-height: 1.35em; }
-.term .row.rule { width: 0; min-width: 100%; overflow: hidden; }
+/* The Screen tab: the pane in xterm.js (liveScreen.ts), at the pane's size, which the page asks for to fit the panel.
+ * xterm scrolls its own history, so neither the panel nor the terminal's box scrolls. */
+.screen { display: flex; flex-direction: column; margin: 0 var(--pad) 12px; border-radius: 12px; background: var(--screen-bg); overflow: hidden; }
+.xterm-host { flex: 1; min-height: 0; padding: 8px 6px; overflow: hidden; }
+.xterm-host .xterm { height: 100%; }
 /* Why the Screen tab is not live: muted, on top of the rows while it scrolls. */
 .screen-note { position: sticky; top: 0; left: 0; z-index: 1; margin: 0; padding: 6px 12px; background: color-mix(in srgb, var(--screen-bg) 88%, transparent); color: color-mix(in srgb, var(--screen-fg) 65%, transparent); font-size: 0.8125rem; }
 .screen-note[hidden] { display: none; }
-.term-probe { position: absolute; visibility: hidden; white-space: pre; }
 /* A− and A+ at the tab bar's end while the Screen tab shows: beside the tabs, never over the screen's rows. */
 .screen-zoom { flex: none; display: flex; gap: 4px; }
 .screen-zoom[hidden] { display: none; }
@@ -617,6 +607,42 @@ button, input, textarea { font: inherit; color: inherit; }
 .tray-key[data-key="Escape"] { color: var(--orange); }
 .tray-key.tray-clear { font-family: var(--sans); font-weight: 600; font-size: 0.8125rem; }
 .tray-key.armed { background: var(--orange); border-color: var(--orange); color: #fff; }
+
+/* The Screen tab's terminal box: what is typed goes into Claude's prompt as it is typed (termInput.ts). Text that did
+ * not arrive (refused, or the network) is shown in red until it does. */
+.term-input { display: flex; flex-direction: column; gap: 6px; }
+.term-input[hidden] { display: none; }
+.term-text {
+  width: 100%;
+  min-height: var(--tap);
+  max-height: calc(var(--vvh, 100dvh) * 0.25);
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--raised);
+  font: max(16px, 1rem)/1.4 var(--mono); /* 16 px or more: iOS doesn't zoom on focus. */
+  resize: none;
+}
+.term-text.unsent { border-color: var(--red); color: var(--red); }
+.term-text:disabled { opacity: 0.6; }
+.term-keys { display: flex; gap: 4px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; padding-bottom: 2px; }
+.term-keys::-webkit-scrollbar { display: none; }
+.term-digits { display: contents; }
+.term-digits[hidden] { display: none; }
+.term-key {
+  flex: 1 0 auto;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0 4px;
+  border-radius: 10px;
+  background: var(--raised);
+  font: 700 0.875rem/1 var(--mono);
+  box-shadow: inset 0 -2px 0 var(--line);
+}
+.term-key.wide { min-width: 56px; }
+.term-key.digit { color: var(--blue); }
+.term-key[data-key="Escape"] { color: var(--orange); }
+.term-key.armed { background: var(--orange); color: #fff; }
 
 .key-cap { font-family: var(--mono); font-weight: 700; }
 /* Just swapped in (dialog keys for the reply box, or back): taps are ignored for a moment, and the controls say so. */

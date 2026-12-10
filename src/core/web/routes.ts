@@ -5,6 +5,8 @@ import type { AnswerRequest, KeyRequest, NewSessionRequest, QuestionAnswer, Read
 export type Route =
   | { kind: 'page'; asset: 'html' | 'js' | 'css' }
   | { kind: 'screen'; id: string }
+  | { kind: 'screenInput'; id: string }
+  | { kind: 'screenSize'; id: string }
   | { kind: 'cards' }
   | { kind: 'events' }
   | { kind: 'folders' }
@@ -21,7 +23,7 @@ export type Route =
   | { kind: 'start' };
 
 export const isMutating = (r: Route) =>
-  r.kind === 'send' || r.kind === 'key' || r.kind === 'answer' || r.kind === 'resume' || r.kind === 'end' || r.kind === 'read' || r.kind === 'start';
+  r.kind === 'send' || r.kind === 'key' || r.kind === 'answer' || r.kind === 'resume' || r.kind === 'end' || r.kind === 'read' || r.kind === 'start' || r.kind === 'screenInput' || r.kind === 'screenSize';
 
 /** Request bodies over this many bytes get 413 before parsing. */
 export const MAX_BODY_BYTES = 131072;
@@ -52,12 +54,14 @@ export function parseRoute(method: string, path: string): Route | { status: 404 
   const p = path.split('?')[0];
   const by = (routes: { GET?: Route; POST?: Route }) => (method === 'GET' || method === 'POST' ? routes[method] : undefined) ?? { status: 405 as const };
   if (Object.hasOwn(FIXED, p)) return by(FIXED[p]);
-  const m = /^\/api\/sessions\/([^/]+)(?:\/(send|key|answer|resume|end|read|screen|events))?$/.exec(p);
+  const m = /^\/api\/sessions\/([^/]+)(?:\/(send|key|answer|resume|end|read|screen|screen\/input|screen\/size|events))?$/.exec(p);
   if (!m) return { status: 404 };
   const id = decode(m[1]);
   if (!id || id === '.' || id === '..' || id.includes('/')) return { status: 404 };
   if (!m[2]) return by({ GET: { kind: 'detail', id } });
   if (m[2] === 'screen') return by({ GET: { kind: 'screen', id } });
+  if (m[2] === 'screen/input') return by({ POST: { kind: 'screenInput', id } });
+  if (m[2] === 'screen/size') return by({ POST: { kind: 'screenSize', id } });
   if (m[2] === 'events') return by({ GET: { kind: 'detailEvents', id } });
   if (m[2] === 'resume') return by({ POST: { kind: 'resume', id } });
   if (m[2] === 'end') return by({ POST: { kind: 'end', id } });

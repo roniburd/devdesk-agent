@@ -38,7 +38,8 @@ import { DETAIL_EVENT_ID, DetailHub, type DetailSetup } from './detailStream';
 import { SendLog, withSends } from '../core/web/sends';
 import { claudeGone } from '../core/sessionSend';
 import { isPaneId, paneTarget, tmuxTargetGone } from '../core/tmux';
-import type { FoldersResponse, ProjectsResponse, ScreenEnd, ScreenFrame } from '../core/web/types';
+import { parseInputBody, parseSizeBody, termSize } from '../core/web/terminal';
+import type { FoldersResponse, ProjectsResponse, ScreenEnd, TermSize } from '../core/web/types';
 
 /**
  * The web access HTTP server: `node:http` on 127.0.0.1 only, wired to the web core. Every request, the page's assets
@@ -68,7 +69,7 @@ export interface WebServerOptions {
   /** How often the request timings' summary goes to the log (TIMINGS_SUMMARY_MS). */
   timingsSummaryMs?: number;
   /** For tests: the screen streams' timings and tmux process (ScreenSetup). */
-  screen?: Pick<ScreenSetup, 'idleMs' | 'debounceMs' | 'pollMs' | 'spawn'>;
+  screen?: Pick<ScreenSetup, 'idleMs' | 'flushMs' | 'spawn' | 'guard'>;
   /** For tests: the detail streams' limits and timings (DetailSetup). */
   detailStreams?: Pick<DetailSetup, 'max' | 'idleMs' | 'pingMs'>;
 }
@@ -416,14 +417,17 @@ export function createWebServer(o: WebServerOptions): WebServer {
   };
 
   /**
-   * The live Screen tab's stream: `screen` events (ScreenFrame, the first one whole), and `end` (ScreenEnd) when it
-   * closes. Closing the stream closes its tmux client. Nothing is ever typed or sized through it.
+   * The Screen tab's terminal: `hello` (the stream id, for its input), `size` (the pane's), `data` (the pane's output,
+   * base64, the first one its whole picture) and `end` (ScreenEnd) when it closes. The pane takes the page's size
+   * (`cols`, `rows` in the query) while the stream is open; closing the stream closes its tmux client.
    */
-  const openScreen = async (res: ServerResponse, id: string, user: string | undefined): Promise<void> => {
+  const openScreen = async (req: IncomingMessage, res: ServerResponse, id: string, user: string): Promise<void> => {
     const card = await cardFor(res, id);
     if (!card) return;
     const pane = await paneOf(res, card);
     if (!pane) return;
+    const q = new URL(req.url ?? '/', 'http://x').searchParams;
+    const size: TermSize = termSize(Number(q.get('cols')), Number(q.get('rows'))) ?? { cols: 80, rows: 24 };
     res.writeHead(200, { ...SECURITY_HEADERS, ...SSE_HEADERS });
     res.flushHeaders();
     let gone = false;
@@ -435,7 +439,8 @@ export function createWebServer(o: WebServerOptions): WebServer {
       if (!gone) res.write(': ping\n\n');
     }, PING_MS);
     const sink = {
-      frame: (f: ScreenFrame) => ev('screen', JSON.stringify(f)),
+      size: (s: TermSize) => ev('size', JSON.stringify(s)),
+      data: (b: Buffer) => ev('data', JSON.stringify({ data: b.toString('base64') })),
       end: (e: ScreenEnd) => {
         ev('end', JSON.stringify(e));
         log(`screen ${streamId ?? '-'} on ${pane} closed: ${e.reason}`);
@@ -450,10 +455,12 @@ export function createWebServer(o: WebServerOptions): WebServer {
       if (streamId) screens.close(streamId);
     });
     try {
-      const r = await screens.open(serverOf(card), pane, sink);
-      if (r === 'busy') return sink.end({ code: 'busy', reason: 'Live view is busy (too many open), updating every few seconds.' });
+      const r = await screens.open(serverOf(card), pane, size, user, sink);
+      if (r === 'busy') return sink.end({ code: 'busy', reason: 'Too many screens are open.' });
       streamId = r;
-      log(`screen ${r} on ${pane} opened${user !== undefined ? ` user=${user}` : ''}`);
+      // Right after the picture: the page types once it has the id.
+      ev('hello', JSON.stringify({ stream: r }));
+      log(`screen ${r} on ${pane} opened ${size.cols}x${size.rows} user=${user}`);
       if (gone) screens.close(r);
     } catch (err) {
       // open() already ended the stream through the sink.
@@ -472,7 +479,7 @@ export function createWebServer(o: WebServerOptions): WebServer {
       case 'detailEvents':
         return openDetail(req, res, route.id, user ?? '');
       case 'screen':
-        return openScreen(res, route.id, user);
+        return openScreen(req, res, route.id, user ?? '');
       case 'folders':
         return sendJson(res, 200, { folders: webFolders(await snapshot.projects()) } satisfies FoldersResponse);
       case 'projects':
@@ -530,6 +537,23 @@ export function createWebServer(o: WebServerOptions): WebServer {
         return card ? answerSession(card, body, serverOf(card), actions, { user }) : NO_CARD;
       }));
       details.kick(route.id);
+    } else if (route.kind === 'screenInput' || route.kind === 'screenSize') {
+      const card = await cardFor(res, route.id);
+      if (!card) return;
+      const pane = await paneOf(res, card);
+      if (!pane) return;
+      if (route.kind === 'screenInput') {
+        const body = parseInputBody(raw);
+        if ('status' in body) return sendError(res, body.status, body.error);
+        const r = await screens.input(body.stream, user, pane, body.seq, body.ops);
+        if (r.status !== 200) return sendError(res, r.status, r.error);
+      } else {
+        const body = parseSizeBody(raw);
+        if ('status' in body) return sendError(res, body.status, body.error);
+        const r = await screens.resize(body.stream, user, pane, body);
+        if (r.status !== 200) return sendError(res, r.status, r.error);
+      }
+      sendJson(res, 200, { ok: true });
     } else if (route.kind === 'end') {
       const card = await cardFor(res, route.id);
       if (card) sendResult(res, await endSession(card, serverOf(card), actions));
