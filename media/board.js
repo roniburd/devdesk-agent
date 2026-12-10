@@ -1114,7 +1114,7 @@ import { countHead, timeLeftText } from '../src/core/usageProgress';
       paneEl.dataset.tone = composerEl.dataset.tone;
       modeBtn.replaceChildren(icon(ICONS[TONE_ICONS[(m && m.tone) || 'default']]), el('span', 'label', m ? m.name : 'Default'));
       modeBtn.title = `${m ? `${m.name}: ${m.description}` : 'Mode'}. Click to change, or press Shift+Tab to cycle.`;
-      const w = where === 'new' ? 'New worktree' : where === 'main' ? 'main' : (worktree() || { name: 'main' }).name;
+      const w = where === 'new' ? 'New worktree' : where === 'main' ? mainLabel() : (worktree() || { name: 'main' }).name;
       whereBtn.replaceChildren(icon(ICONS[where === 'main' ? 'folder' : 'branch']), el('span', 'label', w), icon(ICONS.chevron));
       whereBtn.title = where === 'new' ? 'Starts in a new worktree, named as typed next to this (else after the prompt)' : `Starts in ${w}`;
       nameInput.hidden = where !== 'new';
@@ -1359,7 +1359,25 @@ import { countHead, timeLeftText } from '../src/core/usageProgress';
       modelMenu(which === 'effort' && efforts().length > 1 ? info.models.length : undefined);
     }
 
+    /** What main is called in the pill: with no folder open, the folder sessions start in (Start in to choose one). */
+    function mainLabel() {
+      if (!info.noFolder) return 'main';
+      const f = (info.startFolders || []).find((s) => s.dir === info.startFolder);
+      return f ? f.name : 'Choose a folder';
+    }
+
+    /** Start in with no folder open: the folders to start in, Choose folder…, and opening one in this window. */
+    function folderMenu() {
+      const items = [
+        ...(info.startFolders || []).map((f) => ({ label: f.name, detail: f.dir, checked: f.dir === info.startFolder, pick: () => send('startFolder', { dir: f.dir }) })),
+        { label: 'Choose folder…', description: 'Start sessions in a folder you pick', pick: () => send('browseStartFolder') },
+        { label: 'Open a folder in this window…', description: 'For its worktrees too', pick: () => send('openFolder') },
+      ];
+      popup.open({ anchor: whereBtn, header: 'Start in', hint: 'No folder is open in this window: sessions start in the folder chosen here', items, close: () => prompt.focus() });
+    }
+
     function whereMenu() {
+      if (info.noFolder) return folderMenu();
       const items = [
         { label: 'main', description: 'The workspace itself', checked: where === 'main', pick: () => setWhere('main') },
         ...info.worktrees.map((w) => ({ label: w.name, detail: w.dir, checked: where === w.dir, pick: () => setWhere(w.dir) })),

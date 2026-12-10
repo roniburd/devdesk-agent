@@ -3,6 +3,7 @@ import type { ClaudeAccount } from './core/accounts';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
+import { showNoFolder } from './noFolder';
 import { autoTrustWorktree, trustsWorktreeOnly } from './claudeTrust';
 import { joinArgs, type LaunchMode } from './core/modes';
 import { runCommand } from './core/shellRun';
@@ -187,7 +188,8 @@ export async function newWorktreeSession(
 ): Promise<boolean> {
   const root = workspaceRoot();
   if (!root) {
-    void vscode.window.showInformationMessage('Open a folder to start a worktree session.');
+    const needs = workspaceProvider ? `a ${workspaceProvider.label} workspace or git repository` : 'a git repository';
+    void showNoFolder(`Worktree sessions need a folder open in this window: ${needs}.`, { board: false });
     return false;
   }
   const noWorktrees = noWorktreesReason(root);

@@ -559,7 +559,13 @@ The diff base button switches what the diff compares:
 - **mainline**: everything the worktree changed since it branched (the label says *vs mainline*),
 - **uncommitted**: only changes not committed yet.
 
-DevDesk works in any git repository (and `git worktree`s, including Claude Code's own). In any other folder, there are no worktrees. Sessions and the board still work, all in `main`. Setting: `devdesk.worktrees.root`. The views are hidden only when no folder is open.
+DevDesk works in any git repository (and `git worktree`s, including Claude Code's own). In any other folder, there are no worktrees. Sessions and the board still work, all in `main`. Setting: `devdesk.worktrees.root`.
+
+### With no folder open
+
+Claude needs a folder to run in, but the VS Code window doesn't need one open. With no folder open, the Agent Sessions icon stays in the activity bar. The Claude view lists every session on the machine, and when none is running it offers **Show Claude Board**, **Open Folder…** and **Open Recent…**. The Worktrees and Web Access views come back once a folder is open.
+
+On the board, **Start in** lists the projects other VS Code windows on this machine opened lately (the last `devdesk.web.projectDays` days). Sessions start in the one you pick, or in the newest when you haven't picked one. **Choose folder…** picks any other folder. DevDesk remembers that choice for the next window with no folder open. **Open a folder in this window…** opens one, along with its worktrees. A window with no folder open can't make a new worktree.
 
 ### Create a worktree
 
@@ -1668,7 +1674,7 @@ Settings marked *machine* apply to the whole machine, so set them in your User s
 
 | Setting | Default |
 |---|---|
-| `devdesk.worktrees.root` | the git repository containing the first workspace folder (its main worktree), else the folder itself (no worktrees then); the views are hidden only with no folder open |
+| `devdesk.worktrees.root` | the git repository containing the first workspace folder (its main worktree), else the folder itself (no worktrees then); with no folder open, the Worktrees and Web Access views are hidden and the board starts sessions in the folder chosen under Start in |
 | `devdesk.worktrees.showSessions` | `true` (each worktree lists its Claude sessions above its packages, as the Claude view does; `false`: packages only; the Worktrees view's comment button toggles it) |
 | `devdesk.worktrees.showCleanPackages` | `false` (only packages with changes are listed under a worktree; a clean worktree shows `No changes`) |
 | `devdesk.worktrees.refreshSeconds` | `20` (seconds between the end of one refresh and the start of the next; 0: refresh only on demand) |
@@ -1808,7 +1814,7 @@ Settings marked *machine* apply to the whole machine, so set them in your User s
 | `devdesk.web.cloudflare.team` | *machine*, empty: for the `cloudflare` tunnel, your team name (`<team>.cloudflareaccess.com`); empty denies every request |
 | `devdesk.web.cloudflare.audience` | *machine*, empty: for the `cloudflare` tunnel, the Access application's AUD tag; empty denies every request |
 | `devdesk.web.ngrok.oauthProvider` | *machine*, `google` (`github`, `microsoft`, `gitlab`): what visitors sign in with for the `ngrok` tunnel |
-| `devdesk.web.projectDays` | `14`: the page switches between the projects (workspace roots) the windows on this machine opened in this many days; `0`: only the project of the window that ran Start |
+| `devdesk.web.projectDays` | `14`: the page switches between the projects (workspace roots) the windows on this machine opened in this many days; `0`: only the project of the window that ran Start. The board's Start in offers the same projects in a window with no folder open |
 
 ### Advanced
 

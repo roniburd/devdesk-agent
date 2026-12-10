@@ -411,6 +411,7 @@ export class BoardPanel implements vscode.Disposable, vscode.WebviewPanelSeriali
       /** The board composer's choices, and a message as if its webview sent it. */
       boardComposer: async () => {
         await this.model.loadFeatures();
+        await this.composer.loadStartFolders();
         return this.composer.info();
       },
       boardMessage: (m: unknown) => this.handle(m, this.boardSurface),
@@ -521,6 +522,8 @@ export class BoardPanel implements vscode.Disposable, vscode.WebviewPanelSeriali
           // Without worktrees the board still shows (the composer offers main until the model finds them).
           await this.model.loadFeatures().catch((err: Error) => log.warn(`cannot list worktrees for the board: ${err.message}`));
           this.post();
+          // With no folder open, Start in offers the projects other windows recorded lately.
+          void this.composer.loadStartFolders();
           // Ask Claude for its `/` list now: it takes a few seconds, and the first `/` should not wait.
           void this.composer.commands('main');
           // A new webview (after a window reload) has lost the notice too (the trust warning shows as the session opens).
@@ -609,6 +612,12 @@ export class BoardPanel implements vscode.Disposable, vscode.WebviewPanelSeriali
           return this.composer.removeLaunchDir(m.dir);
         case 'forgetTypedModels':
           return this.composer.forgetCustomModels();
+        case 'startFolder':
+          return await this.composer.pickStartFolder(m.dir);
+        case 'browseStartFolder':
+          return await this.composer.browseStartFolder();
+        case 'openFolder':
+          return void (await vscode.commands.executeCommand('vscode.openFolder'));
         case 'search':
           return await this.history.runSearch(m.query);
         case 'cancelSearch':
@@ -641,6 +650,7 @@ export class BoardPanel implements vscode.Disposable, vscode.WebviewPanelSeriali
           side.post({ type: 'restore', ...this.kept.restore(true) });
           await this.model.loadFeatures().catch((err: Error) => log.warn(`cannot list worktrees for the New Session view: ${err.message}`));
           this.post();
+          void this.composer.loadStartFolders();
           void this.composer.commands('main');
           side.ui.replay();
           return;
@@ -675,6 +685,12 @@ export class BoardPanel implements vscode.Disposable, vscode.WebviewPanelSeriali
           return this.composer.removeLaunchDir(m.dir);
         case 'forgetTypedModels':
           return this.composer.forgetCustomModels();
+        case 'startFolder':
+          return await this.composer.pickStartFolder(m.dir);
+        case 'browseStartFolder':
+          return await this.composer.browseStartFolder();
+        case 'openFolder':
+          return void (await vscode.commands.executeCommand('vscode.openFolder'));
         default:
           // The board's lanes, search and 📊 are not in this view.
           return;
@@ -751,7 +767,7 @@ export class BoardPanel implements vscode.Disposable, vscode.WebviewPanelSeriali
       await this.backlog.add(text);
       return;
     }
-    if (!workspaceRoot()) {
+    if (!this.composer.root()) {
       void vscode.window.showInformationMessage(NO_FOLDER);
       return;
     }

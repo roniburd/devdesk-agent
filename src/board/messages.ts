@@ -91,7 +91,8 @@ export type PanelMessage =
 export type BoardMessage =
   /**
    * `noticeDismissed`: typing in the box (or Escape) removed its notice; `forgetTypedModels`: the model pill's **Forget
-   * typed models**; `toggleCardLine`: the ☰ button turns `devdesk.board.cardLine` on or off.
+   * typed models**; `toggleCardLine`: the ☰ button turns `devdesk.board.cardLine` on or off; `browseStartFolder` and
+   * `openFolder`: Start in's Choose folder… and Open a folder in this window… with no folder open.
    */
   | { type: (typeof BARE)[number] }
   | { type: (typeof CARD_ACTIONS)[number]; id: string }
@@ -106,6 +107,8 @@ export type BoardMessage =
   | { type: 'noticeAction'; id: string }
   /** The × of a directory chip added with `/add-dir`. */
   | { type: 'removeAddDir'; dir: string }
+  /** Start in with no folder open: start sessions in `dir`, one of the folders it offers. */
+  | { type: 'startFolder'; dir: string }
   /** ← out of the board: focus the Claude view, on `id`'s row when given. */
   | { type: 'sidebar'; id?: string }
   /**
@@ -132,7 +135,7 @@ export type BoardMessage =
   | { type: 'rendered'; ms: number; cards: number; postedAt?: number; script?: number; rebuilt?: number };
 
 /** Messages with no fields. */
-const BARE = ['ready', 'settings', 'toggleCardLine', 'noticeDismissed', 'forgetTypedModels', 'usage', 'usageMore', 'cancelSearch', 'setupLimits'] as const;
+const BARE = ['ready', 'settings', 'toggleCardLine', 'noticeDismissed', 'forgetTypedModels', 'usage', 'usageMore', 'cancelSearch', 'setupLimits', 'browseStartFolder', 'openFolder'] as const;
 /** A session card's (`open`, `fork`, `end`, `fixChecks`, `openTicket`) or prompt for later's buttons, on the card `id`. */
 const CARD_ACTIONS = ['open', 'fork', 'end', 'fixChecks', 'openTicket', 'start', 'plan', 'spec', 'draft', 'edit', 'delete'] as const;
 
@@ -161,6 +164,7 @@ export function parseBoardMessage(m: unknown): BoardMessage | undefined {
   if (type === 'pasteImage' && typeof o.data === 'string') return { type, mime: str(o.mime), data: o.data };
   if (type === 'noticeAction' && typeof id === 'string') return { type, id };
   if (type === 'removeAddDir' && typeof o.dir === 'string') return { type, dir: o.dir };
+  if (type === 'startFolder' && typeof o.dir === 'string') return { type, dir: o.dir };
   if (type === 'keep') {
     const patch = parseKeep(o);
     return patch ? { type, ...patch } : undefined;

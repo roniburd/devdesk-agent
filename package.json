@@ -3,7 +3,7 @@
   "displayName": "DevDesk for Claude Code",
   "description": "Claude Code sessions in tmux that keep running when VS Code closes, a Claude Board, and worktree diffs for git repositories, locally or over Remote-SSH.",
   "icon": "images/icon.png",
-  "version": "2.6.1",
+  "version": "2.7.0",
   "publisher": "roniburd",
   "license": "MIT",
   "engines": {
@@ -57,13 +57,12 @@
           "name": "New Session",
           "icon": "media/claude.svg",
           "initialSize": 160,
-          "when": "devdesk.inWorkspace && config.devdesk.board.sidebarPrompt"
+          "when": "config.devdesk.board.sidebarPrompt"
         },
         {
           "id": "devdesk.sessions",
           "name": "Claude",
-          "icon": "media/claude.svg",
-          "when": "devdesk.inWorkspace"
+          "icon": "media/claude.svg"
         },
         {
           "id": "devdesk.features",
@@ -83,7 +82,13 @@
     "viewsWelcome": [
       {
         "view": "devdesk.sessions",
-        "contents": "No Claude sessions are running.\n[New Claude session](command:devdesk.sessions.new)\n[New worktree session](command:devdesk.sessions.newWorktree)\n[Show Claude Board](command:devdesk.board.open)"
+        "contents": "No Claude sessions are running.\n[New Claude session](command:devdesk.sessions.new)\n[New worktree session](command:devdesk.sessions.newWorktree)\n[Show Claude Board](command:devdesk.board.open)",
+        "when": "devdesk.inWorkspace"
+      },
+      {
+        "view": "devdesk.sessions",
+        "contents": "No folder is open in this window. Claude sessions run in a folder: pick one under Start in on the Claude Board, or open one here.\n[Show Claude Board](command:devdesk.board.open)\n[Open Folder…](command:vscode.openFolder)\n[Open Recent…](command:workbench.action.openRecent)",
+        "when": "!devdesk.inWorkspace"
       }
     ],
     "commands": [

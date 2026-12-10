@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import * as vscode from 'vscode';
 import { BoardSessions } from './board/boardSessions';
 import { CliListings } from './board/cliListings';
@@ -35,7 +37,11 @@ import { sessionName } from './core/tmux';
 import { MementoValue } from './state/mementoState';
 import { trustNotice } from './core/trust';
 import { prefillArg, promptArg } from './core/shell';
-import { claudeAccount, claudeAccounts, claudeDefaultAccount, shownPath, boardModels, boardOpensSession, boardPromptPlacement, boardSpecPrompt, sessionsClaudeCommand, sessionsDefaultMode, sessionsModes, sessionsTmuxServer, workspaceRoot } from './config';
+import { claudeAccount, claudeAccounts, claudeDefaultAccount, shownPath, boardModels, boardOpensSession, boardPromptPlacement, boardSpecPrompt, sessionsClaudeCommand, sessionsDefaultMode, sessionsModes, sessionsStateDir, sessionsTmuxServer, webProjectDays, workspaceRoot } from './config';
+import { startFolderOf, startFolders, type StartFolder } from './core/startFolders';
+import { parseProjects, projectMaxAgeMs, projectsPath, recentProjects } from './core/web/projects';
+import { webDir } from './core/web/webState';
+import { log } from './log';
 import type { SessionCard } from './core/sessions';
 import type { SessionsModel } from './sessionsModel';
 import type { ClaudeAccount } from './core/accounts';
@@ -44,10 +50,14 @@ import { startNumbered, type SessionRowSelector } from './sessionsCommands';
 import type { SessionViewState } from './sessionViewState';
 import { newWorktreeLaunchDir, newWorktreeSession, noWorktreesReason, type WorktreeTaskStore } from './worktreeSessions';
 
-export const NO_FOLDER = 'Open a folder to start a session.';
+export const NO_FOLDER = 'No folder to start in: choose one under Start in, or open a folder in this window.';
+/** Why Start in offers no new worktree in a window with no folder open. */
+export const NO_FOLDER_WORKTREES = 'No new worktrees: no folder is open in this window';
 const MAX_COMPLETIONS = 50;
 /** `globalState` key of the models typed with `/model` that the pill offers (`BoardComposer.customModels`). */
 const CUSTOM_MODELS_KEY = 'devdesk.board.customModels';
+/** `globalState` key of the folder chosen under Start in with no folder open (`BoardComposer.startFolder`). */
+const START_FOLDER_KEY = 'devdesk.board.startFolder';
 
 /** The composer's choices, posted with the board. */
 export interface ComposerInfo {
@@ -92,6 +102,12 @@ export interface ComposerInfo {
   accounts: { name: string; description: string }[];
   /** The account a session starts in when none is picked (`devdesk.claude.defaultAccount`). */
   defaultAccount: string;
+  /** No folder is open in this window: Start in offers `startFolders` instead of main and its worktrees. */
+  noFolder: boolean;
+  /** With no folder open, the folders Start in offers (the one chosen last, then the projects recorded lately). */
+  startFolders: StartFolder[];
+  /** With no folder open, the folder sessions start in (one of `startFolders`), or empty for none. */
+  startFolder: string;
 }
 
 /** A row in the composer's `/` or `@` popup: what it shows, and what picking it puts in the prompt (`@` rows use some fields). */
@@ -144,6 +160,13 @@ export class BoardComposer implements vscode.Disposable {
    * window adds and forgets them too. The extension's own state, never Claude's settings.
    */
   private readonly customModels: MementoValue<string[]>;
+  /**
+   * The folder chosen under Start in in a window with no folder open (one of the recent projects, or Choose folder…),
+   * kept in `globalState` for the next window with no folder.
+   */
+  private readonly startFolder: MementoValue<string>;
+  /** The project roots other windows recorded lately (projects.json), newest first: `loadStartFolders`. */
+  private recentRoots: string[] = [];
   /** The Claude accounts (not the default one) the board started sessions in, by `launchKey` (`model` holds the account's name; see `launchedAccountNames`). */
   private launchedAccounts = new Map<string, Launch>();
   /** The models the board started sessions with, until their session is gone (see `launchedModels`). */
@@ -170,6 +193,56 @@ export class BoardComposer implements vscode.Disposable {
     this.customModels = new MementoValue(state, CUSTOM_MODELS_KEY, (kept) =>
       Array.isArray(kept) ? [...new Set(kept.filter((m): m is string => typeof m === 'string' && m.length > 0))] : [],
     );
+    this.startFolder = new MementoValue(state, START_FOLDER_KEY, (kept) => (typeof kept === 'string' ? kept : ''));
+  }
+
+  /**
+   * Where sessions start: the workspace root, or with no folder open the folder chosen under Start in (`startFolderOf`);
+   * undefined when there is none.
+   */
+  root(): string | undefined {
+    return workspaceRoot() ?? startFolderOf(this.startFolder.get(), this.startFolders());
+  }
+
+  /** The folders Start in offers with no folder open (none with one open). */
+  private startFolders(): StartFolder[] {
+    return workspaceRoot() ? [] : startFolders(this.startFolder.get(), this.recentRoots, existsSync);
+  }
+
+  /** Reads the projects other windows recorded lately (projects.json), for Start in with no folder open. */
+  async loadStartFolders(): Promise<void> {
+    if (workspaceRoot()) return;
+    const path = projectsPath(webDir(sessionsStateDir()));
+    const text = await readFile(path, 'utf8').catch(() => '');
+    const roots = recentProjects(parseProjects(text), Date.now(), projectMaxAgeMs(webProjectDays()), existsSync).map((e) => e.root);
+    if (roots.join('\n') === this.recentRoots.join('\n')) return;
+    this.recentRoots = roots;
+    this.changed.fire();
+  }
+
+  /** Start in's choice with no folder open: one of the folders it offers (anything else is ignored). */
+  async pickStartFolder(dir: string): Promise<void> {
+    if (!this.startFolders().some((f) => f.dir === dir)) return;
+    await this.startFolder.set(dir);
+    this.changed.fire();
+  }
+
+  /** Start in's Choose folder…: asks for a folder to start sessions in, and starts in it from now on. */
+  async browseStartFolder(): Promise<void> {
+    const current = this.root();
+    const picked = await vscode.window.showOpenDialog({
+      canSelectFolders: true,
+      canSelectFiles: false,
+      canSelectMany: false,
+      openLabel: 'Start Sessions Here',
+      title: 'Choose the folder Claude sessions start in',
+      defaultUri: current ? vscode.Uri.file(current) : undefined,
+    });
+    const dir = picked?.[0]?.fsPath;
+    if (!dir) return;
+    log.info(`board: sessions start in ${dir} (no folder open)`);
+    await this.startFolder.set(dir);
+    this.changed.fire();
   }
 
   /** The running sessions a command can go to: pick one, check its prompt, type into it, open it. */
@@ -183,8 +256,8 @@ export class BoardComposer implements vscode.Disposable {
     const modes = sessionsModes();
     const models = this.modelRows();
     return {
-      notReady: workspaceRoot() ? '' : NO_FOLDER,
-      noWorktrees: this.noWorktrees(workspaceRoot()),
+      notReady: this.root() ? '' : NO_FOLDER,
+      noWorktrees: workspaceRoot() ? this.noWorktrees(workspaceRoot()) : NO_FOLDER_WORKTREES,
       opensSession: boardOpensSession(),
       placement: boardPromptPlacement(),
       modes: modes.map((m) => ({ name: m.name, description: m.description ?? m.args, tone: modeTone(m) })),
@@ -199,6 +272,9 @@ export class BoardComposer implements vscode.Disposable {
       unstackable: UNSTACKABLE,
       maxStacked: MAX_STACKED,
       ...this.accountsInfo(),
+      noFolder: !workspaceRoot(),
+      startFolders: this.startFolders(),
+      startFolder: workspaceRoot() ? '' : (this.root() ?? ''),
     };
   }
 
@@ -231,7 +307,7 @@ export class BoardComposer implements vscode.Disposable {
 
   /** The model pill's rows: `devdesk.board.models`, else the CLI's (as last listed for main), else Claude's aliases. */
   modelRows(): ModelChoice[] {
-    const root = workspaceRoot();
+    const root = this.root();
     const listing = root ? this.listings.listing(root) : undefined;
     return modelChoices(boardModels(), listing?.models, [...this.customModels.get()]);
   }
@@ -250,7 +326,7 @@ export class BoardComposer implements vscode.Disposable {
 
   /** Whether the CLI's models for main are not listed yet but may come (see `ComposerInfo.modelsListing`). */
   private modelsListing(): boolean {
-    const root = workspaceRoot();
+    const root = this.root();
     if (!root || boardModels().length) return false;
     return this.listings.mayList(root);
   }
@@ -262,7 +338,7 @@ export class BoardComposer implements vscode.Disposable {
    * Returns at once for Default, a model offered (or one of Claude's aliases), or with `devdesk.board.models` set.
    */
   async modelsListed(model: string | undefined): Promise<void> {
-    const root = workspaceRoot();
+    const root = this.root();
     if (!model || !root || model === DEFAULT_CHOICE || boardModels().length || this.allowedRows().some((r) => r.value === model)) return;
     await this.commands(root);
     await this.listings.listed(root);
@@ -390,8 +466,10 @@ export class BoardComposer implements vscode.Disposable {
    * `options.extraArgs`); true when it started.
    */
   async start(prompt: string, choice: LaunchChoice, options: StartOptions = {}): Promise<boolean> {
-    const root = workspaceRoot();
+    const root = this.root();
     if (!root) throw new Error(NO_FOLDER);
+    // With no folder open there are no worktrees to make: the window knows none of the chosen folder's.
+    if (choice.where === 'new' && !workspaceRoot()) throw new Error(NO_FOLDER_WORKTREES);
     // Checks before a launch go here, or in a handler before it calls start.
     const feature = this.worktrees().find((f) => f.dir === choice.where) ?? { name: 'main', dir: root, isMain: true };
     // Untrusted: the session must open. A new worktree's session is checked where it starts (its package for a Claude
@@ -496,7 +574,7 @@ export class BoardComposer implements vscode.Disposable {
    * where New Worktree Session starts Claude (the package of a Claude Code worktree), as far as known before it runs.
    */
   dirOf(where: string): string | undefined {
-    const root = workspaceRoot();
+    const root = this.root();
     if (where === 'new' && root) return newWorktreeLaunchDir(root, this.model.featureList.find((f) => f.isMain)?.packages ?? []);
     return this.worktrees().find((f) => f.dir === where)?.dir ?? root;
   }

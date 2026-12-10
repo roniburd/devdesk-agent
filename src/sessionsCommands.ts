@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import * as vscode from 'vscode';
+import { showNoFolder } from './noFolder';
 import { endedDir, removeEndedRecord } from './core/ended';
 import { featureForCwd, runningCopy, type SessionCard } from './core/sessions';
 import { readRegistries } from './core/sessionInfo';
@@ -79,7 +80,7 @@ export function openFeatureSession(model: SessionsModel, tree: SessionRowSelecto
 export async function newSession(model: SessionsModel, tree: SessionRowSelector, mode = sessionsDefaultMode(), account?: ClaudeAccount): Promise<void> {
   const root = workspaceRoot();
   if (!root) {
-    void vscode.window.showInformationMessage('Open a folder to start a Claude session.');
+    void showNoFolder('No folder is open in this window: open one, or pick where the session starts under Start in on the Claude Board.');
     return;
   }
   // More than one Claude account (devdesk.claude.accounts): asks which.
