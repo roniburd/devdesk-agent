@@ -20,7 +20,7 @@ import {
   type ProgramStatus,
 } from '../src/core/programStatus';
 import type { SessionCard } from '../src/core/sessions';
-import { sendBlocker } from '../src/core/sessionSend';
+import { replyBlocker, sendBlocker } from '../src/core/sessionSend';
 import { claudeShellCommand } from '../src/core/tmux';
 
 const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64');
@@ -142,7 +142,9 @@ describe('cardWithProgramStatus', () => {
 describe('screenWithProgramStatus', () => {
   const idleScreen = { empty: true, working: false };
   it('trusts Claude’s report for a turn or an open dialog', () => {
-    expect(screenWithProgramStatus(idleScreen, status({ state: 'working' }))).toEqual({ empty: false, working: true });
+    // A turn leaves the prompt as the screen shows it: Claude takes typing while it works.
+    expect(screenWithProgramStatus(idleScreen, status({ state: 'working' }))).toEqual({ empty: true, working: true });
+    expect(screenWithProgramStatus({ empty: false, working: false }, status({ state: 'working' }))).toEqual({ empty: false, working: true });
     expect(screenWithProgramStatus(idleScreen, status({ state: 'blocked', kind: 'question' }))).toEqual({ empty: false, working: false });
     // The spinner scrape saw a turn that has ended: Claude says it is done.
     expect(screenWithProgramStatus({ empty: true, working: true }, status({ state: 'done' }))).toEqual({ empty: true, working: false });
@@ -159,6 +161,14 @@ describe('screenWithProgramStatus', () => {
     expect(sendBlocker(c, 'compact', screenWithProgramStatus(idleScreen, status({ state: 'working' })))).toMatch(/is working/);
     expect(sendBlocker(c, 'compact', screenWithProgramStatus(idleScreen, status({ state: 'blocked' })))).toMatch(/not at an empty prompt/);
     expect(sendBlocker(c, 'compact', screenWithProgramStatus(idleScreen, status({ state: 'idle' })))).toBeUndefined();
+  });
+
+  it('feeds replyBlocker: a reply goes in during a turn at an empty prompt, not after typed text or into a dialog', () => {
+    const c = card({ state: 'working', name: 'S' });
+    expect(replyBlocker(c, 'and the tests too', screenWithProgramStatus(idleScreen, status({ state: 'working' })))).toBeUndefined();
+    expect(replyBlocker(c, '/compact', screenWithProgramStatus(idleScreen, status({ state: 'working' })))).toMatch(/is working/);
+    expect(replyBlocker(c, 'more', screenWithProgramStatus({ empty: false, working: false }, status({ state: 'working' })))).toMatch(/not at an empty prompt/);
+    expect(replyBlocker(c, 'more', screenWithProgramStatus(idleScreen, status({ state: 'blocked' })))).toMatch(/not at an empty prompt/);
   });
 
   it('programStatusBlocksArrow: only an open dialog, not a running turn (Claude takes typing while it works)', () => {

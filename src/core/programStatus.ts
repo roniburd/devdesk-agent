@@ -177,13 +177,14 @@ export function cardsWithProgramStatus(cards: SessionCard[], statuses: ReadonlyM
 }
 
 /**
- * What a capture of the pane showed (`screen`), corrected by Claude's own report when there is one: `working` and
- * `blocked` mean a turn runs or a dialog (permission, question) is open, so nothing can be typed in; `idle`, `done`
- * and `error` mean no turn runs. Whether text is typed at the prompt only the screen tells (the protocol never says).
+ * What a capture of the pane showed (`screen`), corrected by Claude's own report when there is one: `working` means a
+ * turn runs, `blocked` that a dialog (permission, question) is open, so nothing can be typed in; `idle`, `done` and
+ * `error` mean no turn runs. Whether text is typed at the prompt only the screen tells (the protocol never says), so
+ * a turn keeps the screen's `empty`: Claude takes typing while it works, and its prompt box stays open and empty.
  */
 export function screenWithProgramStatus(screen: PromptScreen, status: ProgramStatus | undefined): PromptScreen {
   if (!status) return screen;
-  if (status.state === 'working') return { ...screen, working: true, empty: false };
+  if (status.state === 'working') return { ...screen, working: true };
   if (status.state === 'blocked') return { ...screen, working: false, empty: false };
   return { ...screen, working: false };
 }

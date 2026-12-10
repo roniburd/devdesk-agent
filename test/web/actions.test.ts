@@ -131,13 +131,18 @@ describe('sendText', () => {
     expect(sendKeys(t)).toEqual([]);
   });
 
-  it("refuses while Claude's own report says it works or a dialog is open, as the board does", async () => {
-    for (const state of ['working', 'blocked'] as const) {
+  it("refuses while Claude's own report says a dialog is open, and a command while it works, as the board does", async () => {
+    for (const [state, text] of [['blocked', 'hello'], ['working', '/compact']] as const) {
       const t = fakeTmux({ capture: EMPTY_SCREEN });
       const d = deps(t, { programStatus: async () => ({ state, at: Date.now(), pid: 101 }) });
-      expect(await sendText(card(), 'hello', 'devdesk', d), state).toMatchObject({ status: 409, body: { code: 'blocked' } });
+      expect(await sendText(card(), text, 'devdesk', d), state).toMatchObject({ status: 409, body: { code: 'blocked' } });
       expect(sendKeys(t)).toEqual([]);
     }
+    // A reply while Claude's own report says it works: the screen shows the prompt empty, so it goes in (Claude queues it).
+    const working = fakeTmux({ capture: EMPTY_SCREEN });
+    const w = deps(working, { programStatus: async () => ({ state: 'working', at: Date.now(), pid: 101 }) });
+    expect(await sendText(card(), 'hello', 'devdesk', w)).toMatchObject({ status: 200 });
+    expect(sendKeys(working)).not.toEqual([]);
     const idle = deps(fakeTmux({ capture: EMPTY_SCREEN }), { programStatus: async () => ({ state: 'idle', at: Date.now(), pid: 101 }) });
     expect(await sendText(card(), 'hello', 'devdesk', idle)).toMatchObject({ status: 200 });
   });
