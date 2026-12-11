@@ -614,35 +614,29 @@ button, input, textarea { font: inherit; color: inherit; }
 .term-input[hidden] { display: none; }
 .term-text {
   width: 100%;
-  min-height: var(--tap);
+  min-height: var(--tap-lg);
   max-height: calc(var(--vvh, 100dvh) * 0.25);
-  padding: 10px 12px;
+  padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--raised);
-  font: max(16px, 1rem)/1.4 var(--mono); /* 16 px or more: iOS doesn't zoom on focus. */
+  font-size: max(16px, 1rem); /* 16 px or more: iOS doesn't zoom on focus. */
+  line-height: 1.4;
   resize: none;
 }
 .term-text.unsent { border-color: var(--red); color: var(--red); }
 .term-text:disabled { opacity: 0.6; }
-.term-keys { display: flex; gap: 4px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; padding-bottom: 2px; }
-.term-keys::-webkit-scrollbar { display: none; }
-.term-digits { display: contents; }
-.term-digits[hidden] { display: none; }
-.term-key {
-  flex: 1 0 auto;
-  min-width: 40px;
-  min-height: 40px;
-  padding: 0 4px;
-  border-radius: 10px;
-  background: var(--raised);
-  font: 700 0.875rem/1 var(--mono);
-  box-shadow: inset 0 -2px 0 var(--line);
-}
-.term-key.wide { min-width: 56px; }
-.term-key.digit { color: var(--blue); }
-.term-key[data-key="Escape"] { color: var(--orange); }
-.term-key.armed { background: var(--orange); color: #fff; }
+/* Under the box, as under the Transcript's reply box: `/` and Keys on the left, Esc, ^C and Send on the right. Keys opens
+ * the row of the other keys, and a dialog's digits show over the row only while it is open. */
+.term-actions { display: flex; gap: 8px; align-items: center; }
+.term-actions .interrupt { margin: 0 0 0 auto; }
+.term-actions .send { min-width: 88px; }
+.term-ctrl-c { min-width: var(--tap-sm); padding: 0 10px; font: 700 0.875rem/1 var(--mono); }
+.term-ctrl-c.armed { background: var(--orange); border-color: var(--orange); color: #fff; }
+.term-tray, .term-digits { display: flex; gap: 4px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; padding-bottom: 2px; }
+.term-tray::-webkit-scrollbar, .term-digits::-webkit-scrollbar { display: none; }
+.term-tray[hidden], .term-digits[hidden] { display: none; }
+.tray-key.digit { color: var(--blue); }
 
 .key-cap { font-family: var(--mono); font-weight: 700; }
 /* Just swapped in (dialog keys for the reply box, or back): taps are ignored for a moment, and the controls say so. */

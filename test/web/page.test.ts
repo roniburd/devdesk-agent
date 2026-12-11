@@ -325,7 +325,8 @@ describe('session', () => {
     expect(p.visible(p.$('.panel.transcript'))).toBe(false);
     expect(p.visible(p.$('.keys'))).toBe(false);
     expect(p.visible(p.$('.term-input'))).toBe(true);
-    expect(p.$$('.term-keys button[data-key]').map((b) => b.dataset.key)).toEqual(['1', '2', '3', 'Escape', 'Tab', 'BTab', 'Up', 'Down', 'Left', 'Right', 'C-c', 'Enter']);
+    expect(p.$$('.term-digits button').map((b) => b.dataset.key)).toEqual(['1', '2', '3']);
+    expect(p.$$('.term-actions button').map((b) => b.textContent)).toEqual(['/', 'Keys', 'Esc', '^C', 'Send']);
     // The Transcript tab keeps the dialog keys.
     p.$$('.tabs .tab')[0].click();
     expect(p.visible(p.$('.keys'))).toBe(true);
@@ -1057,7 +1058,15 @@ describe('the Screen tab: a real terminal, and its box', () => {
     await p.live();
     expect(p.visible(p.$('.term-input'))).toBe(true);
     expect(p.visible(p.$('textarea.reply-text'))).toBe(false);
-    expect(p.$$('.term-keys button').map((b) => b.textContent)).toEqual(['Esc', 'Tab', '⇧Tab', '↑', '↓', '←', '→', '^C', '⏎']);
+    // As under the reply box: `/`, Keys, Esc, ^C and Send; Keys opens the other keys.
+    expect(p.$$('.term-actions button').map((b) => b.textContent)).toEqual(['/', 'Keys', 'Esc', '^C', 'Send']);
+    expect(p.visible(p.$('.term-tray'))).toBe(false);
+    (p.$('.term-actions .keys-toggle') as HTMLButtonElement).click();
+    expect(p.visible(p.$('.term-tray'))).toBe(true);
+    expect(p.$('.term-actions .keys-toggle')!.getAttribute('aria-expanded')).toBe('true');
+    expect(p.$$('.term-tray button').map((b) => b.textContent)).toEqual(['Tab', '⇧Tab', '↑', '↓', '←', '→']);
+    (p.$('.term-actions .keys-toggle') as HTMLButtonElement).click();
+    expect(p.visible(p.$('.term-tray'))).toBe(false);
     p.tab('Transcript');
     expect(p.visible(p.$('textarea.reply-text'))).toBe(true);
     expect(p.visible(p.$('.term-input'))).toBe(false);
@@ -1089,27 +1098,40 @@ describe('the Screen tab: a real terminal, and its box', () => {
     await p.batch();
     expect(p.inputs().map((b) => b.ops)).toEqual([[{ text: 'hello' }, { key: 'Enter' }]]);
     expect(p.box().value).toBe('');
-    (p.$('.term-keys button[data-key="Tab"]') as HTMLButtonElement).click();
+    (p.$('.term-tray button[data-key="Tab"]') as HTMLButtonElement).click();
+    await p.batch();
+    // Send is Enter, also with nothing typed (Claude's prompt may hold what the box no longer shows).
+    (p.$('.term-actions .send') as HTMLButtonElement).click();
     await p.batch();
     // Backspace in an empty box deletes what Claude's prompt had.
     p.box().dispatchEvent(new p.win.KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }));
     await p.batch();
-    expect(p.inputs().slice(1).map((b) => b.ops)).toEqual([[{ key: 'Tab' }], [{ key: 'BSpace' }]]);
-    for (const b of p.$$('.term-keys button')) {
+    expect(p.inputs().slice(1).map((b) => b.ops)).toEqual([[{ key: 'Tab' }], [{ key: 'Enter' }], [{ key: 'BSpace' }]]);
+    for (const b of p.$$('.term-input button')) {
       const e = new p.win.Event('pointerdown', { cancelable: true });
       b.dispatchEvent(e);
       expect(e.defaultPrevented).toBe(true);
     }
   });
 
+  it('types a slash with the / button, where the cursor is', async () => {
+    const p = await sessionPage();
+    await p.live();
+    (p.$('.term-actions .slash-button') as HTMLButtonElement).click();
+    await p.batch();
+    expect(p.box().value).toBe('/');
+    expect(p.inputs().map((b) => b.ops)).toEqual([[{ text: '/' }]]);
+  });
+
   it('asks for a second tap before Ctrl+C', async () => {
     const p = await sessionPage();
     await p.live();
-    const ctrlC = p.$('.term-keys button[data-key="C-c"]') as HTMLButtonElement;
+    const ctrlC = p.$('.term-actions button[data-key="C-c"]') as HTMLButtonElement;
     ctrlC.click();
     await p.batch();
     expect(p.inputs()).toEqual([]);
     expect(ctrlC.classList.contains('armed')).toBe(true);
+    expect(p.$('.term-input .tray-hint')!.textContent).toBe('Tap ^C again to send Ctrl+C.');
     ctrlC.click();
     await p.batch();
     expect(p.inputs().map((b) => b.ops)).toEqual([[{ key: 'C-c' }]]);
